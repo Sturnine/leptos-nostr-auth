@@ -111,7 +111,6 @@ impl Platform {
     }
 }
 
-/// The RP ID every ceremony uses: a non-empty configured value, else a non-empty hostname.
 pub fn pick_rp_id(configured: Option<&str>, hostname: Option<String>) -> String {
     configured
         .filter(|rp_id| !rp_id.is_empty())
@@ -179,7 +178,6 @@ pub async fn prf_capability() -> Option<bool> {
     None
 }
 
-/// Hide passkeys only when WebAuthn is absent or the browser says PRF is unavailable.
 pub fn passkey_option_visible(has_public_key_credential: bool, prf: Option<bool>) -> bool {
     has_public_key_credential && prf != Some(false)
 }
