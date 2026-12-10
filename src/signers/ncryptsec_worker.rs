@@ -104,7 +104,6 @@ mod imp {
     }
 
     impl FallbackCause {
-        /// Apps without a worker fall back silently.
         const fn warns(self) -> bool {
             !matches!(self, Self::NoUrl)
         }

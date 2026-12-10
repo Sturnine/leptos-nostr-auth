@@ -177,14 +177,13 @@ mod tests {
     use nostr::event::Event;
     use nostr::nips::nip19::ToBech32;
 
+    // The NIP-49 spec test vector.
     const CRYPTSEC: &str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p";
     const CRYPTSEC_PUBKEY: &str =
         "672a31bfc59d3f04548ec9b7daeeba2f61814e8ccc40448045007f5479f693a3";
 
     const SECRET_KEY_HEX: &str = "3501454135014541350145413501453fefb02227e449e57cf4d3a3ce05378683";
     const CAP_MESSAGE: &str = "this key's scrypt cost (log_n 19) is above the supported maximum of 18; re-encrypt it with a lower log_n";
-
-    // The NIP-49 spec test vector.
 
     fn over_cap() -> Vec<u8> {
         let mut bytes = EncryptedSecretKey::from_bech32(CRYPTSEC).unwrap().as_vec();

@@ -20,10 +20,7 @@ pub struct PasskeySession {
     /// The authenticated user's public key.
     pub public_key: PublicKey,
     keys: Keys,
-    /// Raw credential ID bytes, as returned by the browser's WebAuthn API
-    /// (`credential.rawId`). Not encoded — callers that persist this (see
-    /// `PersistedSession::passkey_credential_id`) base64url-encode it themselves;
-    /// `authenticate` takes raw bytes back, not an encoded string.
+    /// `credential.rawId` as raw bytes, not base64url, which is also what `authenticate` takes.
     pub credential_id: Vec<u8>,
 }
 
@@ -54,11 +51,8 @@ impl PasskeySession {
     /// click.
     /// The same passkey + same PRF salt always produces the same Nostr key (deterministic).
     ///
-    /// Pass `Some(credential_id)` to restrict the browser prompt to one specific
-    /// stored credential (used when restoring a persisted session). Pass `None`
-    /// for discoverable login, where the browser presents all stored passkeys
-    /// for this origin and the user picks one (used for "I already have a
-    /// passkey" with no prior session).
+    /// `Some(credential_id)` restricts the prompt to that credential. `None` is a discoverable
+    /// login: the browser offers every passkey for the RP ID.
     ///
     /// Dropping the future takes the browser's prompt down, where the browser honours it. To keep
     /// the prompt through a timeout or `select!`, keep polling the same future, or spawn it.
@@ -409,9 +403,8 @@ mod imp {
         Ok(PrfOutcome::Output(Zeroizing::new(bytes)))
     }
 
-    /// Tags, not `instanceof`, which fails for buffers from another realm. Accepted values take
-    /// the same `new Uint8Array(value)` copy as before, so the bytes cannot change; that
-    /// constructor coerces anything else (a number `n` becomes `n` zero bytes).
+    /// Tags, not `instanceof`, which fails for buffers from another realm. The tag check gates
+    /// `new Uint8Array(value)`, which coerces anything else (a number `n` becomes `n` zero bytes).
     fn buffer_bytes(value: &JsValue) -> Option<Vec<u8>> {
         let to_string: js_sys::Function = Reflect::get(
             &Object::get_prototype_of(&Object::new()),
@@ -730,7 +723,7 @@ mod tests {
         );
     }
 
-    // Method for both vectors: output -> SHA-256 -> secp256k1 secret, computed outside the crate (Python hashlib and a pure-Python multiply, checked with openssl).
+    // Both vectors were computed outside the crate: output -> SHA-256 -> secp256k1 secret.
     #[cfg(not(feature = "ssr"))]
     #[test]
     fn prf_derivation_vector() {

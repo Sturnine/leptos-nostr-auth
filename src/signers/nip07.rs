@@ -184,14 +184,12 @@ mod imp {
     }
 
     /// Dropping the losing `getPublicKey` future leaves its `JsFuture` callbacks alive until the
-    /// extension answers. That is accepted: one pair per load for an extension that never answers,
-    /// as a cancelled restore leaks today.
+    /// extension answers: one pair per load, for an extension that never answers.
     pub(super) async fn get_public_key_within(
         timeout_ms: u32,
     ) -> Result<Nip07Handle, NostrAuthError> {
         use core::pin::pin;
         use futures::future::{Either, select};
-        // A named local: dropping the timer resolves `fired`.
         let timer = RpcTimer::start_ms(timeout_ms);
         let answer = pin!(get_public_key());
         match select(answer, JsFuture::from(timer.fired().clone())).await {
@@ -222,7 +220,6 @@ mod imp {
         checked_event(&request, handle.public_key, &returned)
     }
 
-    /// A NIP-44 result has nothing to verify, so the extension's current account is checked first.
     async fn ensure_account(handle: &Nip07Handle) -> Result<(), NostrAuthError> {
         if get_public_key().await?.public_key == handle.public_key {
             Ok(())
