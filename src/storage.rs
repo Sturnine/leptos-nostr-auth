@@ -186,7 +186,6 @@ pub fn awaited_session(session: &PersistedSession) -> Result<LockedSession, Nost
     })
 }
 
-/// A passkey restore whose `get` has already started.
 pub struct PendingRestore {
     pending: PendingPasskey,
     stored_pk: PublicKey,
@@ -216,11 +215,9 @@ pub fn begin_passkey_restore(
 /// its prompt. Public docs and the README quote it as "30 s".
 pub const EXTENSION_RESTORE_TIMEOUT_MS: u32 = 30_000;
 
-/// Restore a stored session. A passkey fails closed, never prompting, and an ncryptsec never
-/// decrypts; see
-/// [`begin_passkey_restore`]. The extension's answer is bounded by
-/// [`EXTENSION_RESTORE_TIMEOUT_MS`]. A timeout is `ExtensionTimeout`, and the caller keeps the
-/// session as for any failure.
+/// A passkey fails closed, never prompting (see [`begin_passkey_restore`]), and an ncryptsec never
+/// decrypts. The extension's answer is bounded by [`EXTENSION_RESTORE_TIMEOUT_MS`]; a timeout is
+/// `ExtensionTimeout`, and the caller keeps the session as for any failure.
 pub async fn restore_session(
     session: &PersistedSession,
     bunker_timeout_secs: u32,

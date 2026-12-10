@@ -447,7 +447,6 @@ pub fn NostrAuthModal(
                     </div>
                 </div>
             </Show>
-            // Challenges often arrive at signing and at restore, with the modal closed
             <Show when=move || !open.get() && current_auth_url().is_some()>
                 <div
                     data-nostr-backdrop=""
@@ -971,7 +970,6 @@ fn StepPasskey(
                 <button
                     on:click=move |_| {
                         let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
-                        // `None`: a discoverable login, where the browser offers every stored passkey.
                         await_ceremony(PasskeySession::begin_authenticate(&rp, None), false);
                     }
                 >
