@@ -539,16 +539,16 @@ pub(super) enum Effect<W> {
     CloseSocket,
 }
 
-/// How a reconnect ended. Passed by value, so no error text has to survive a trip through JS.
 pub(super) type ReconnectOutcome = Result<(), NostrAuthError>;
 
 pub(super) trait ReconnectWaker {
     fn wake(self, outcome: ReconnectOutcome);
 }
 
-/// Serializes reconnects: the first caller leads, and the rest wait for its outcome.
+/// One shared attempt (a reconnect, or the signing proof): the first caller leads, the rest wait
+/// for its outcome.
 pub(super) struct ReconnectGate<W> {
-    /// `None` when no reconnect is running.
+    /// `None` when no attempt is running.
     followers: RefCell<Option<Vec<W>>>,
 }
 
