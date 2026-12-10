@@ -447,6 +447,7 @@ pub fn NostrAuthModal(
                     </div>
                 </div>
             </Show>
+            // Approval links arrive at signing and restore too, while the modal is closed
             <Show when=move || !open.get() && current_auth_url().is_some()>
                 <div
                     data-nostr-backdrop=""
