@@ -476,7 +476,6 @@ mod imp {
         let _ = ws.close();
     }
 
-    /// Run what a relay frame or a lost socket caused, after the `Inflight` borrow has ended.
     fn run_effects(effects: Vec<Effect<RpcWaker>>, ws: Option<&web_sys::WebSocket>) {
         for effect in effects {
             match effect {
@@ -699,9 +698,8 @@ mod imp {
             Ok((public_key, attempt.disarm()))
         }
 
-        /// Concurrent callers serialize on `connect_lock`: only the first caller
-        /// actually reconnects; subsequent callers wait for that attempt's outcome instead of each
-        /// opening their own socket (which would orphan all but one in-flight RPC until timeout).
+        /// Concurrent callers share one reconnect, because a socket each would orphan all but one
+        /// in-flight RPC until timeout.
         /// A follower waits as long as the leader can take: one open per relay.
         async fn ensure_ws(&self) -> Result<web_sys::WebSocket, NostrAuthError> {
             if self.conn.closed.get() {
