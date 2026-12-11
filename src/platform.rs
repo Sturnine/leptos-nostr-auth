@@ -128,7 +128,7 @@ pub fn pick_rp_id(configured: Option<&str>, hostname: Option<String>) -> String 
     configured
         .filter(|rp_id| !rp_id.is_empty())
         .map(str::to_owned)
-        .or_else(|| hostname.filter(|host| !host.is_empty() && !is_ip_literal(host)))
+        .or_else(|| hostname.filter(|host| !host.is_empty()))
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
@@ -209,8 +209,6 @@ mod tests {
         assert_eq!(pick_rp_id(None, Some(String::new())), "localhost");
         assert_eq!(pick_rp_id(Some(""), Some(String::new())), "localhost");
         assert_eq!(pick_rp_id(None, None), "localhost");
-        assert_eq!(pick_rp_id(None, Some("127.0.0.1".to_owned())), "localhost");
-        assert_eq!(pick_rp_id(None, Some("[::1]".to_owned())), "localhost");
         assert_eq!(pick_rp_id(Some("rp"), Some("127.0.0.1".to_owned())), "rp");
     }
 
