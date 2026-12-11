@@ -2,6 +2,10 @@
     clippy::exhaustive_structs,
     reason = "#[component] generates the exported props struct, which cannot take attributes"
 )]
+#![expect(
+    clippy::empty_enums,
+    reason = "#[component] derives TypedBuilder, which emits uninhabited marker enums beside the props"
+)]
 use codee::string::JsonSerdeCodec;
 use futures::future::{AbortHandle, Abortable};
 use leptos::context::Provider;
