@@ -409,7 +409,8 @@ What is saved per method, besides the public key:
   again until the page reloads (a key that does not match its ncryptsec only shows when the unlock
   decrypts it, so a reload offers it once more). A login or a logout removes it.
 - **Never hide the login button behind `is_restoring`.** With a relay down a restore can take
-  minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`. A login or logout
+  minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`, or with
+  `ExtensionNotFound` if `window.nostr` never appears. A login or logout
   ends it at once. It is false on the first hydrated render.
 - An extension that asks permission on every call prompts on every load until the user forgets
   the session.
