@@ -23,13 +23,20 @@ pub(super) const MAX_BUNKER_RELAYS: usize = 5;
 /// Extra wait granted once to a request whose link a mounted modal can show.
 pub(super) const AUTH_URL_TIMEOUT_SECS: u32 = 300;
 pub(super) const SUBSCRIPTION_ID: &str = "nip46-persistent";
-/// NIP-44 v2 refuses a longer plaintext.
+/// NIP-44's 2-byte length prefix holds at most 65,535 bytes. A longer plaintext needs the extended
+/// 6-byte prefix, which signers written before it cannot decrypt, so no request, and no answer a
+/// request draws, goes past it.
 pub(super) const MAX_PLAINTEXT_BYTES: usize = 65_535;
+/// Longest `nip44_encrypt` text whose answer still fits in `MAX_PLAINTEXT_BYTES`.
+const MAX_NIP44_ENCRYPT_TEXT_BYTES: usize = 40_960;
+/// Longest `sign_event` request whose answer, the signed event, still fits in `MAX_PLAINTEXT_BYTES`.
+const MAX_SIGN_EVENT_BYTES: usize = MAX_PLAINTEXT_BYTES - 1024;
 /// Base64 of a maximal NIP-44 v2 payload: version, nonce, 2-byte length, padded plaintext, MAC.
+#[cfg(test)]
 const MAX_PAYLOAD_CHARS: usize = (1_usize + 32 + 2 + 65_536 + 32).div_ceil(3) * 4;
-/// The largest genuine frame is a maximal payload in a kind 24133 event, which the relay wraps in an
-/// `EVENT` frame; the rest of the frame is under 1 KiB.
-pub(super) const MAX_FRAME_CHARS: usize = MAX_PAYLOAD_CHARS + 1024;
+/// Bounds the work a hostile frame can cause. The largest genuine response, a `nip44_encrypt` answer
+/// whose request is at the cap, is about 132 K chars in extended-prefix form.
+pub(super) const MAX_FRAME_CHARS: usize = 262_144;
 const MAX_AUTH_URL_BYTES: usize = 2048;
 
 const MALFORMED_RESPONSE: &str = "remote signer sent a malformed response";
@@ -39,7 +46,7 @@ const UNEXPECTED_RESULT: &str = "remote signer sent an unexpected result";
 const REFUSED_AUTH_URL: &str = "remote signer sent an approval link that is not a safe https URL";
 const REQUEST_BUILD_FAILED: &str = "could not build the request";
 const REQUEST_TOO_LARGE: &str =
-    "request is too large for NIP-44 (65,535 bytes at most), so it was not sent";
+    "request is too large for a remote signer, so it was not sent";
 /// Fixed text for a socket that went away. A close carries nothing trusted.
 const SOCKET_LOST: &str = "relay connection lost";
 const SOCKET_REPLACED: &str = "relay connection replaced while this request was pending; the signer may still have received it, so check before retrying";
@@ -53,7 +60,6 @@ pub(super) struct BunkerTarget {
     pub(super) secret: Option<String>,
 }
 
-/// The overlay network the page itself is served from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Overlay {
     None,
@@ -67,7 +73,8 @@ impl Overlay {
     }
 
     fn suffix_of(host: &str) -> Option<Self> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let lowered = host.to_ascii_lowercase();
+        let host = lowered.strip_suffix('.').unwrap_or(&lowered);
         if host.strip_suffix(".onion").is_some() {
             Some(Self::Onion)
         } else if host.strip_suffix(".i2p").is_some() {
@@ -213,6 +220,20 @@ pub(super) fn request_message(
     }
 }
 
+/// Refuses a request whose answer would need the extended NIP-44 prefix.
+fn answer_too_large(message: &NostrConnectMessage, plaintext_len: usize) -> bool {
+    let NostrConnectMessage::Request { method, params, .. } = message else {
+        return false;
+    };
+    match method {
+        NostrConnectMethod::SignEvent => plaintext_len > MAX_SIGN_EVENT_BYTES,
+        NostrConnectMethod::Nip44Encrypt => {
+            params.get(1).is_some_and(|text| text.len() > MAX_NIP44_ENCRYPT_TEXT_BYTES)
+        }
+        _ => false,
+    }
+}
+
 /// Encrypt and sign a kind 24133 event. Takes the time as an argument because upstream's builder
 /// reads the system clock, which this crate must not reach on wasm.
 pub(super) fn request_event(
@@ -222,7 +243,7 @@ pub(super) fn request_event(
     created_at: Timestamp,
 ) -> Result<Event, RpcFailure> {
     let plaintext = message.as_json();
-    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+    if plaintext.len() > MAX_PLAINTEXT_BYTES || answer_too_large(message, plaintext.len()) {
         return Err(RpcFailure::TooLarge);
     }
     let content = nip44::encrypt(keys.secret_key(), &remote, plaintext, nip44::Version::V2)
@@ -1389,8 +1410,33 @@ mod tests {
         .unwrap()
     }
 
+    fn raw_request(method: NostrConnectMethod, params: Vec<String>) -> NostrConnectMessage {
+        NostrConnectMessage::Request {
+            id: ID.to_owned(),
+            method,
+            params,
+        }
+    }
+
+    fn sized_to(method: NostrConnectMethod, total: usize) -> NostrConnectMessage {
+        let base = raw_request(method, vec![String::new()]).as_json().len();
+        raw_request(method, vec!["a".repeat(total - base)])
+    }
+
     #[test]
-    fn request_event_refuses_over_the_nip44_limit() {
+    fn request_event_refuses_over_the_plaintext_cap() {
+        let fx = Fx::new(NostrConnectMethod::GetPublicKey);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |total| sized_to(NostrConnectMethod::GetPublicKey, total);
+        let sent = request_event(&fx.client, remote, &message(MAX_PLAINTEXT_BYTES), at).unwrap();
+        assert_eq!(sent.content.len(), MAX_PAYLOAD_CHARS);
+        let refused = request_event(&fx.client, remote, &message(MAX_PLAINTEXT_BYTES + 1), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
+    }
+
+    #[test]
+    fn request_event_refuses_a_nip44_encrypt_whose_answer_would_not_fit() {
         let fx = Fx::new(NostrConnectMethod::Nip44Encrypt);
         let remote = fx.remote.public_key();
         let at = Timestamp::from_secs(AT);
@@ -1401,13 +1447,32 @@ mod tests {
             };
             request_message(ID.to_owned(), &request, DEFAULT_BUNKER_PERMS)
         };
-        let base = message(0).as_json().len();
-        let limit = MAX_PLAINTEXT_BYTES - base;
-        let sent = request_event(&fx.client, remote, &message(limit), at).unwrap();
-        assert!(sent.content.len() <= MAX_FRAME_CHARS);
-        let refused = request_event(&fx.client, remote, &message(limit + 1), at);
+        assert!(request_event(&fx.client, remote, &message(40_960), at).is_ok());
+        let refused = request_event(&fx.client, remote, &message(40_961), at);
         assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
     }
+
+    #[test]
+    fn request_event_refuses_a_sign_event_whose_answer_would_not_fit() {
+        let fx = Fx::new(NostrConnectMethod::SignEvent);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |total| sized_to(NostrConnectMethod::SignEvent, total);
+        assert!(request_event(&fx.client, remote, &message(64_511), at).is_ok());
+        let refused = request_event(&fx.client, remote, &message(64_512), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
+    }
+
+    #[test]
+    fn extended_prefix_answer_of_70_kb_settles() {
+        let mut fx = Fx::new(NostrConnectMethod::Nip44Encrypt);
+        let event = fx.response(&"a".repeat(70_000));
+        let got = frame(&event);
+        assert!(got.len() > 88_496, "{}", got.len());
+        assert!(only_outcome(fx.feed(&got)).is_ok());
+        assert!(!fx.pending());
+    }
+
 
     #[test]
     fn connect_perms_are_the_configured_list() {
@@ -2262,6 +2327,7 @@ mod tests {
             "onion relay on an onion origin refused"
         );
         assert!(with("ws://x.onion.", onion), "trailing dot");
+        assert!(!with("ws://x.onion..", onion), "one trailing dot only");
         assert!(
             with("ws://x.b32.i2p", i2p),
             "i2p relay on an i2p origin refused"

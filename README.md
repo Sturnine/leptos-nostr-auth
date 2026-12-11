@@ -247,17 +247,18 @@ platform, security key or another device.
 ## Bunkers (NIP-46)
 
 - A `bunker://` URI may list up to five relays, which must be `wss://`. `ws://` is accepted only on
-  localhost, and for a `.onion` or `.i2p` relay when the page itself is served from the same overlay
-  (a saved one is refused again on a clearnet origin). A URI's one-time secret may be spent after a failed or cancelled try, so a retry can
-  need a new URI.
+  localhost, and for a `.onion` or `.i2p` relay when the page itself is served from the same
+  overlay (a saved one is refused again on a clearnet origin). A URI's one-time secret may be spent
+  after a failed or cancelled try, so a retry can need a new URI.
 - A signer that asks for approval with an `auth_url` gets a link in the modal (never a popup). It
   shows even while the modal is closed. Mount exactly one modal (the provider already has one):
   each mounted modal shows the same link. With none mounted the request fails at its timeout with
   `BunkerAuthRequired`. With a link, a request
   waits an extra 300 s. The longest call bounds are on `bunker_timeout_secs` on docs.rs.
-- A bunker request over 65,535 bytes (NIP-44 v2's limit) fails at once and is not sent, so a very
-  long event cannot be signed through a bunker. A dismissed approval link ends its wait at the
-  deadline with `BunkerAuthRequired`.
+- A bunker request over 65,535 bytes, or one whose answer would be (a `sign_event` within 1 KiB of
+  that, a `nip44_encrypt` of more than 40,960 bytes of text), fails at once and is not sent: longer
+  NIP-44 messages need its extended length prefix, which older signers cannot read. A dismissed
+  approval link ends its wait at the deadline with `BunkerAuthRequired`.
 - The first NIP-44 call on a session that has not signed yet first asks the signer to sign an
   unpublished check event. Some signers ask the user to approve it.
 - A saved bunker session keeps its pairing key (not the Nostr key) in localStorage, in clear. It
