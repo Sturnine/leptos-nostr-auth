@@ -285,7 +285,7 @@ mod imp {
         public_key_result, request_event, request_message, rotate_to_front, signed_event_result,
         subscribe_frame,
     };
-    use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
+    use crate::types::NostrAuthError;
 
     thread_local! {
         /// Global because challenges often arrive at `sign_event` and at restore, with the modal
