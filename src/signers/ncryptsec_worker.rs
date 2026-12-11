@@ -61,6 +61,7 @@ mod imp {
     const VERSION: u32 = 1;
     const READY: &str = "leptos-nostr-auth/ncryptsec-worker";
     const READY_TIMEOUT_SECS: u32 = 10;
+    const REPLY_BASE_SECS: u32 = 60;
     const KEY_LEN: u32 = 32;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +243,7 @@ mod imp {
                     deliver(&inbox, WorkerEvent::Error);
                 })
             };
-            // A reply that cannot be deserialized fires only this event, and the reply wait has no timer.
+            // A reply that cannot be deserialized fires only this event,.
             let on_message_error = {
                 let inbox = Rc::clone(&inbox);
                 Closure::<dyn FnMut(MessageEvent)>::new(move |_| {
@@ -265,7 +266,7 @@ mod imp {
 
         /// `None` means the timer fired.
         async fn next(&self, timeout: Option<u32>) -> Option<WorkerEvent> {
-            // Safe because the ready-phase future runs on through the post and into `next(None)`
+            // Safe because the ready-phase future runs on through the post and into the reply wait
             // within one microtask checkpoint, so no worker event can slip in between.
             self.inbox.borrow_mut().event = None;
             let (woken, resolve, _) = make_rpc_promise();
@@ -289,8 +290,8 @@ mod imp {
             self.worker.terminate();
             let wake = self.inbox.borrow_mut().wake.take();
             if let Some(wake) = wake {
-                // `JsFuture` frees its callbacks only when its promise settles, and the reply wait
-                // has no timer to settle it, so a cancelled future would leak them.
+                // `JsFuture` frees its callbacks only when its promise settles, so a cancelled
+                // future would leak them if this did not settle it.
                 let _ = wake.call0(&JsValue::UNDEFINED);
             }
         }
@@ -392,11 +393,23 @@ mod imp {
             return Err(NostrAuthError::NcryptsecDecryptAborted);
         }
 
-        let secret_key = match guard.next(None).await {
-            Some(WorkerEvent::Message(data)) => read_reply(&data)?,
-            _ => return Err(NostrAuthError::NcryptsecDecryptAborted),
-        };
+        let secret_key = await_reply(&guard, reply_timeout_secs(encrypted.log_n())).await?;
         Ok(RawKeySession::from_secret_key(secret_key))
+    }
+
+    /// Scrypt on a slow device scales with `log_n`; this only has to end a worker that died without an `error` event.
+    fn reply_timeout_secs(log_n: u8) -> u32 {
+        REPLY_BASE_SECS.saturating_mul(1 << log_n.saturating_sub(16).min(16))
+    }
+
+    async fn await_reply(
+        guard: &WorkerGuard,
+        timeout_secs: u32,
+    ) -> Result<SecretKey, NostrAuthError> {
+        match guard.next(Some(timeout_secs)).await {
+            Some(WorkerEvent::Message(data)) => read_reply(&data),
+            _ => Err(NostrAuthError::NcryptsecDecryptAborted),
+        }
     }
 
     pub(super) fn run_worker() {
@@ -505,6 +518,12 @@ mod imp {
         }
 
         #[test]
+        fn reply_timeout_doubles_per_log_n_above_16() {
+            assert_eq!(reply_timeout_secs(10), REPLY_BASE_SECS);
+            assert_eq!(reply_timeout_secs(16), REPLY_BASE_SECS);
+            assert_eq!(reply_timeout_secs(18), 4 * REPLY_BASE_SECS);
+        }
+        #[test]
         fn no_url_is_silent() {
             assert!(!FallbackCause::NoUrl.warns());
             for cause in [
@@ -536,6 +555,24 @@ mod imp {
 
         fn eval(code: &str) -> JsValue {
             js_sys::eval(code).unwrap()
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_silent_worker_aborts_after_the_reply_timeout() {
+            use futures::future::{Either, select};
+            crate::signers::test_ws::install();
+            let worker: Worker = eval("({ terminate() {} })").unchecked_into();
+            let guard = WorkerGuard::new(worker);
+            let wait = Box::pin(await_reply(&guard, 1));
+            let cap = Box::pin(crate::signers::test_ws::tick(2500));
+            let outcome = match select(wait, cap).await {
+                Either::Left((outcome, _)) => Some(outcome),
+                Either::Right(_) => None,
+            };
+            assert!(
+                matches!(outcome, Some(Err(NostrAuthError::NcryptsecDecryptAborted))),
+                "the reply wait is unbounded or wrong: {outcome:?}"
+            );
         }
 
         #[wasm_bindgen_test]
