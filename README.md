@@ -256,8 +256,9 @@ platform, security key or another device.
   `BunkerAuthRequired`. With a link, a request
   waits an extra 300 s. The longest call bounds are on `bunker_timeout_secs` on docs.rs.
 - A bunker request over 65,535 bytes, or one whose answer would be (a `sign_event` within 1 KiB of
-  that, a `nip44_encrypt` of more than 40,960 bytes of text), fails at once and is not sent: longer
-  NIP-44 messages need its extended length prefix, which older signers cannot read. A dismissed
+  that), fails at once and is not sent, and so does a `nip44_encrypt` or `nip44_decrypt` of a
+  message over 40,960 bytes: longer NIP-44 messages need its extended length prefix, which older
+  signers cannot read. A dismissed
   approval link ends its wait at the deadline with `BunkerAuthRequired`.
 - The first NIP-44 call on a session that has not signed yet first asks the signer to sign an
   unpublished check event. Some signers ask the user to approve it.

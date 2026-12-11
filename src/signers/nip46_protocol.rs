@@ -233,6 +233,11 @@ fn answer_too_large(message: &NostrConnectMessage, plaintext_len: usize) -> bool
     }
 }
 
+pub(super) fn message_too_large(message: &NostrConnectMessage) -> bool {
+    let len = message.as_json().len();
+    len > MAX_PLAINTEXT_BYTES || answer_too_large(message, len)
+}
+
 /// Encrypt and sign a kind 24133 event. Takes the time as an argument because upstream's builder
 /// reads the system clock, which this crate must not reach on wasm.
 pub(super) fn request_event(
@@ -241,10 +246,10 @@ pub(super) fn request_event(
     message: &NostrConnectMessage,
     created_at: Timestamp,
 ) -> Result<Event, RpcFailure> {
-    let plaintext = message.as_json();
-    if plaintext.len() > MAX_PLAINTEXT_BYTES || answer_too_large(message, plaintext.len()) {
+    if message_too_large(message) {
         return Err(RpcFailure::TooLarge);
     }
+    let plaintext = message.as_json();
     let content = nip44::encrypt(keys.secret_key(), &remote, plaintext, nip44::Version::V2)
         .map_err(|_unbuilt| RpcFailure::Build)?;
     UnsignedEvent::new(
