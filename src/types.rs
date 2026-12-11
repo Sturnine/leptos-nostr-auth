@@ -73,7 +73,9 @@ impl AuthResult {
     /// in the extension. A missing `window.nostr` or `signEvent` returns
     /// [`NostrAuthError::ExtensionNotFound`]. Other refused requests and returns are
     /// [`NostrAuthError::SigningFailed`], and malformed input is
-    /// [`NostrAuthError::Serialization`]. Match the variant, not the text.
+    /// [`NostrAuthError::Serialization`]. A bunker relay that refuses the request is
+    /// [`NostrAuthError::BunkerRelayRefused`], and a bunker request too large to send is
+    /// [`NostrAuthError::SigningFailed`]. Match the variant, not the text.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
         match self {
             Self::Extension(h) => h.sign_event(event_json).await,
