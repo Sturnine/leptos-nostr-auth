@@ -222,10 +222,22 @@ mod imp {
         })
     }
 
-    pub(super) fn begin_create(rp_id: &str, rp_name: &str) -> Result<Pending, NostrAuthError> {
+    fn credentials_container() -> Result<web_sys::CredentialsContainer, NostrAuthError> {
         let window = web_sys::window()
             .ok_or_else(|| NostrAuthError::PasskeyFailed("no window object".into()))?;
-        let credentials = window.navigator().credentials();
+        let navigator = window.navigator();
+        let present = |scope: &JsValue, name: &str| {
+            Reflect::get(scope, &name.into()).is_ok_and(|v| !v.is_undefined() && !v.is_null())
+        };
+        if !present(&navigator, "credentials") || !present(&js_sys::global(), "PublicKeyCredential")
+        {
+            return Err(NostrAuthError::PasskeyNotSupported);
+        }
+        Ok(navigator.credentials())
+    }
+
+    pub(super) fn begin_create(rp_id: &str, rp_name: &str) -> Result<Pending, NostrAuthError> {
+        let credentials = credentials_container()?;
 
         // Not linked to the Nostr key: WebAuthn bookkeeping only.
         let user_id = random_bytes(16);
@@ -289,9 +301,7 @@ mod imp {
         rp_id: &str,
         credential_id: Option<&[u8]>,
     ) -> Result<Pending, NostrAuthError> {
-        let window = web_sys::window()
-            .ok_or_else(|| NostrAuthError::PasskeyFailed("no window object".into()))?;
-        let credentials = window.navigator().credentials();
+        let credentials = credentials_container()?;
 
         let options = Object::new();
         let pk_opts = Object::new();
@@ -357,18 +367,18 @@ mod imp {
     }
 
     fn prf_outcome(credential: &JsValue) -> Result<PrfOutcome, NostrAuthError> {
-        let extensions = Reflect::get(credential, &"getClientExtensionResults".into())
-            .and_then(|f| {
-                f.dyn_ref::<js_sys::Function>()
-                    .ok_or(JsValue::UNDEFINED)?
-                    .call0(credential)
-            })
-            .map_err(|e| {
-                NostrAuthError::PasskeyFailed(format!(
-                    "getClientExtensionResults failed: {}",
-                    js_err_msg(&e)
-                ))
-            })?;
+        let Some(results_fn) = Reflect::get(credential, &"getClientExtensionResults".into())
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        else {
+            return Err(NostrAuthError::PasskeyNotSupported);
+        };
+        let extensions = results_fn.call0(credential).map_err(|e| {
+            NostrAuthError::PasskeyFailed(format!(
+                "getClientExtensionResults failed: {}",
+                js_err_msg(&e)
+            ))
+        })?;
 
         let Ok(prf) = Reflect::get(&extensions, &"prf".into()) else {
             return Ok(PrfOutcome::Unavailable);
@@ -531,7 +541,7 @@ mod imp {
         #[wasm_bindgen_test]
         fn sync_ceremony_throw_is_not_a_debug_dump() {
             js_sys::eval(
-                "globalThis.__nav = globalThis.navigator; globalThis.window = globalThis; \
+                "globalThis.__nav = globalThis.navigator; globalThis.window = globalThis; globalThis.PublicKeyCredential = class {}; \
                  globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
                  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { credentials: { \
                    create() { throw new TypeError('boom'); }, get() { throw new TypeError('boom'); } } } });",
@@ -550,6 +560,35 @@ mod imp {
             }
         }
 
+        #[wasm_bindgen_test]
+        fn missing_extension_results_method_is_not_supported() {
+            let err = prf_outcome(&js_sys::eval("({ rawId: new ArrayBuffer(3) })").unwrap());
+            assert!(
+                matches!(err, Err(NostrAuthError::PasskeyNotSupported)),
+                "{err:?}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        fn missing_credentials_container_is_not_supported() {
+            js_sys::eval(
+                "globalThis.__nav = globalThis.navigator; globalThis.window = globalThis; \
+                 globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
+                 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });",
+            )
+            .unwrap();
+            let results = [
+                begin_create("example.com", "Example").map(|_| ()),
+                begin_authenticate("example.com", None).map(|_| ()),
+            ];
+            js_sys::eval("Object.defineProperty(globalThis, 'navigator', { configurable: true, value: globalThis.__nav });").unwrap();
+            for got in results {
+                assert!(
+                    matches!(got, Err(NostrAuthError::PasskeyNotSupported)),
+                    "{got:?}"
+                );
+            }
+        }
         #[wasm_bindgen_test]
         fn missing_raw_id_is_rejected() {
             let fake = js_sys::eval(&format!(
