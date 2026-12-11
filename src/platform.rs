@@ -116,6 +116,7 @@ impl Platform {
 }
 
 /// An IP address has no WebAuthn RP ID, and `location.hostname` brackets an IPv6 one.
+#[cfg(any(test, not(feature = "ssr")))]
 pub fn is_ip_literal(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')

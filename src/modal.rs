@@ -2003,6 +2003,7 @@ mod wasm_tests {
     use crate::signers::memory_probe::{matches, sentinel};
     use wasm_bindgen_test::wasm_bindgen_test;
 
+    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
     #[wasm_bindgen_test]
     fn distinct_keydown_events_each_dismiss_one_prompt() {
         use wasm_bindgen::JsCast as _;
