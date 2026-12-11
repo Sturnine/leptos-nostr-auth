@@ -813,6 +813,7 @@ fn StepBunker(
     let (uri, set_uri) = secret_signal();
     let (loading, set_loading) = signal(false);
     let timeout = config.bunker_timeout_secs;
+    let perms = StoredValue::new(config.bunker_perms);
 
     let connect = move || {
         if loading.get_untracked() {
@@ -825,8 +826,9 @@ fn StepBunker(
         }
         set_error.set(None);
         set_loading.set(true);
+        let perms = perms.get_value();
         attempt.spawn(async move {
-            match BunkerSession::connect(&uri_val, timeout).await {
+            match BunkerSession::connect_with_perms(&uri_val, timeout, &perms).await {
                 Ok(session) => {
                     set_loading.set(false);
                     on_auth.run(AuthResult::Bunker(Box::new(session)));

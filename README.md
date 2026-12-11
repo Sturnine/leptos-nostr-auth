@@ -192,6 +192,7 @@ The defaults suit most apps.
 | `rp_id` | `None`: the page's hostname, or `localhost` | Leave it unset. See [Passkeys](#passkeys) |
 | `rp_name` | `"Nostr App"` | Shown in the passkey prompt |
 | `ncryptsec_worker_url` | `None` | Worker script for `ncryptsec` decryption. See [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread) |
+| `bunker_perms` | `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"` | NIP-46 permissions asked of the signer when pairing. Drop the two `nip44_*` entries if you never call NIP-44, so a stolen pairing key cannot decrypt. `BunkerSession::connect_with_perms` takes the same list |
 
 `NostrAuthModal` also works without the provider. You own `open`, and it returns to its method
 list after a login:
@@ -555,6 +556,8 @@ The changes most apps hit:
   same overlay, and `ncryptsec` keys with `log_n` above 18
   are refused (`InvalidNcryptsec`): "this key's scrypt cost (log_n 19) is above the supported
   maximum of 18; re-encrypt it with a lower log_n".
+- `NostrAuthConfig` gained `bunker_perms`, so struct literals that list every field need
+  `..Default::default()`. The default requests the same permissions as before.
 - `NostrAuthConfig` gained `ncryptsec_worker_url`, so struct literals that list every field need
   `..Default::default()`. Until you set up the worker, `ncryptsec` decryption stays on the main
   thread (see

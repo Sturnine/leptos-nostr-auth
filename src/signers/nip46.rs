@@ -1,7 +1,7 @@
 use nostr::key::{Keys, PublicKey};
 use nostr::types::RelayUrl;
 
-use crate::types::NostrAuthError;
+use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
 /// An established NIP-46 remote signing session.
 ///
@@ -29,6 +29,8 @@ pub struct BunkerSession {
     /// stored session is built from the session's own signer key and relays, not from this field.
     pub bunker_uri: String,
     timeout_secs: u32,
+    /// Sent only by the pairing `connect`.
+    perms: String,
     client_keys: Keys,
     remote_pubkey: PublicKey,
     /// Relays to try, working relay first.
@@ -61,7 +63,21 @@ impl BunkerSession {
     /// yet supported). Returns [`NostrAuthError::BunkerAuthRequired`] when the signer asks for
     /// approval and no modal is mounted to show the link when the timeout fires.
     pub async fn connect(uri: &str, timeout_secs: u32) -> Result<Self, NostrAuthError> {
-        imp::connect(uri, timeout_secs).await
+        Self::connect_with_perms(uri, timeout_secs, DEFAULT_BUNKER_PERMS).await
+    }
+
+    /// [`BunkerSession::connect`] requesting `perms` from the signer, the comma-separated NIP-46
+    /// permission list of [`crate::types::NostrAuthConfig::bunker_perms`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`BunkerSession::connect`].
+    pub async fn connect_with_perms(
+        uri: &str,
+        timeout_secs: u32,
+        perms: &str,
+    ) -> Result<Self, NostrAuthError> {
+        imp::connect(uri, timeout_secs, perms).await
     }
 
     /// Reconnect a previously-authorized session without the bunker's original pairing secret.
@@ -251,7 +267,7 @@ mod imp {
         public_key_result, request_event, request_message, rotate_to_front, signed_event_result,
         subscribe_frame,
     };
-    use crate::types::NostrAuthError;
+    use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
     thread_local! {
         /// Global because challenges often arrive at `sign_event` and at restore, with the modal
@@ -504,12 +520,14 @@ mod imp {
     pub(super) async fn connect(
         uri: &str,
         timeout_secs: u32,
+        perms: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
         let target = parse_bunker_uri(uri, page_overlay())?;
         let handshake = Handshake::Pair {
             secret: target.secret.clone(),
         };
-        BunkerSession::connect_with_keys(target, timeout_secs, Keys::generate(), handshake).await
+        BunkerSession::connect_with_keys(target, timeout_secs, perms, Keys::generate(), handshake)
+            .await
     }
 
     pub(super) fn close(session: &BunkerSession) {
@@ -527,6 +545,7 @@ mod imp {
         BunkerSession::connect_with_keys(
             target,
             timeout_secs,
+            DEFAULT_BUNKER_PERMS,
             Keys::new(secret_key),
             Handshake::Restore,
         )
@@ -641,6 +660,7 @@ mod imp {
         async fn connect_with_keys(
             target: BunkerTarget,
             timeout_secs: u32,
+            perms: &str,
             client_keys: Keys,
             handshake: Handshake,
         ) -> Result<Self, NostrAuthError> {
@@ -655,6 +675,7 @@ mod imp {
                 public_key: remote,
                 bunker_uri: String::new(),
                 timeout_secs,
+                perms: perms.to_owned(),
                 client_keys,
                 remote_pubkey: remote,
                 relays: relays.clone(),
@@ -902,7 +923,7 @@ mod imp {
                 )));
             }
             let id = generate_request_id();
-            let message = request_message(id.clone(), request);
+            let message = request_message(id.clone(), request, &self.perms);
             let event = request_event(
                 &self.client_keys,
                 self.remote_pubkey,
@@ -969,6 +990,7 @@ mod imp {
                 public_key: client_keys.public_key(),
                 bunker_uri: String::new(),
                 timeout_secs: 1,
+                perms: String::new(),
                 remote_pubkey: Keys::generate().public_key(),
                 client_keys,
                 relays: relays.iter().map(|r| RelayUrl::parse(r).unwrap()).collect(),
@@ -995,6 +1017,44 @@ mod imp {
             );
             let err = BunkerSession::connect(&uri, 1).await.err().unwrap();
             assert!(!format!("{err:?}").contains("tok"), "{err:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn pairing_sends_the_configured_perms() {
+            use futures::future::{Either, select};
+            test_ws::install();
+            let remote = Keys::generate();
+            let uri = format!(
+                "bunker://{}?relay=wss%3A%2F%2Fok.example",
+                remote.public_key().to_hex()
+            );
+            let pairing = Box::pin(BunkerSession::connect_with_perms(&uri, 1, "sign_event:1"));
+            let Either::Right(_) = select(pairing, Box::pin(test_ws::tick(100))).await else {
+                unreachable!();
+            };
+            let ws = test_ws::sockets().get(0);
+            let frames = test_ws::take_sent(&ws);
+            let frame = frames
+                .into_iter()
+                .find(|f| f.starts_with("[\"EVENT\""))
+                .unwrap();
+            let Ok(nostr::message::ClientMessage::Event(event)) =
+                nostr::message::ClientMessage::from_json(frame)
+            else {
+                unreachable!();
+            };
+            let plain = nostr::nips::nip44::decrypt(
+                remote.secret_key(),
+                &event.pubkey,
+                event.content.as_str(),
+            )
+            .unwrap();
+            let nostr::nips::nip46::NostrConnectMessage::Request { params, .. } =
+                nostr::nips::nip46::NostrConnectMessage::from_json(plain).unwrap()
+            else {
+                unreachable!();
+            };
+            assert_eq!(params.get(2).map(String::as_str), Some("sign_event:1"));
         }
 
         #[wasm_bindgen_test]
@@ -1026,6 +1086,7 @@ mod imp {
     pub(super) async fn connect(
         _uri: &str,
         _timeout_secs: u32,
+        _perms: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
         Err(NostrAuthError::BunkerConnectionFailed(NOT_ON_SERVER.into()))
     }
@@ -1103,6 +1164,7 @@ mod tests {
             public_key: client_keys.public_key(),
             bunker_uri: String::new(),
             timeout_secs: 1,
+            perms: String::new(),
             remote_pubkey: client_keys.public_key(),
             client_keys,
             relays: Vec::new(),
@@ -1293,6 +1355,7 @@ pub(super) mod server_tests {
             public_key: client_keys.public_key(),
             bunker_uri: String::new(),
             timeout_secs: 1,
+            perms: String::new(),
             remote_pubkey: client_keys.public_key(),
             client_keys,
             relays: Vec::new(),
