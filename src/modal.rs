@@ -2004,6 +2004,24 @@ mod wasm_tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
+    fn distinct_keydown_events_each_dismiss_one_prompt() {
+        use wasm_bindgen::JsCast as _;
+        let keydown = || -> web_sys::KeyboardEvent {
+            js_sys::eval("new Event('keydown')")
+                .unwrap()
+                .unchecked_into()
+        };
+        let (a, b) = (keydown(), keydown());
+        let mut last = None;
+        let first = escape_prompt(&mut last, a.clone(), || Some("a".to_owned()));
+        let again = escape_prompt(&mut last, a, || Some("b".to_owned()));
+        let second = escape_prompt(&mut last, b, || Some("b".to_owned()));
+        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(again.as_deref(), Some("a"));
+        assert_eq!(second.as_deref(), Some("b"));
+    }
+
+    #[wasm_bindgen_test]
     fn take_secret_wipes_buffer_on_drop() {
         let (read, set) = signal(String::new());
         let value = sentinel();
