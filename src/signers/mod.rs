@@ -25,8 +25,8 @@ pub use ncryptsec_worker::run_ncryptsec_worker;
 pub use nip07::Nip07Handle;
 pub use nip46::BunkerSession;
 pub(crate) use nip46::{
-    auth_url_host, current_auth_url, dismiss_auth_prompt, register_auth_presenter,
-    unregister_auth_presenter,
+    auth_url_host, current_auth_prompt_id, current_auth_url, dismiss_auth_prompt,
+    dismiss_auth_prompt_id, register_auth_presenter, unregister_auth_presenter,
 };
 pub use passkey::PasskeySession;
 pub(crate) use passkey::PendingPasskey;
@@ -52,31 +52,42 @@ pub(crate) fn is_nip44_payload(payload: &str) -> bool {
         .is_ok_and(|bytes| bytes.first() == Some(&2) && (99..=65_603).contains(&bytes.len()))
 }
 
+/// `Default_Ignorable_Code_Point` plus general category Cf, merged (Unicode 16.0), and the line
+/// separators U+2028 and U+2029, which `char::is_control` also misses.
+#[cfg(not(feature = "ssr"))]
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{AD}', '\u{AD}'),
+    ('\u{34F}', '\u{34F}'),
+    ('\u{600}', '\u{605}'),
+    ('\u{61C}', '\u{61C}'),
+    ('\u{6DD}', '\u{6DD}'),
+    ('\u{70F}', '\u{70F}'),
+    ('\u{890}', '\u{891}'),
+    ('\u{8E2}', '\u{8E2}'),
+    ('\u{115F}', '\u{1160}'),
+    ('\u{17B4}', '\u{17B5}'),
+    ('\u{180B}', '\u{180F}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{206F}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFA0}', '\u{FFA0}'),
+    ('\u{FFF0}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0000}', '\u{E0FFF}'),
+];
+
 /// Remove what could disguise relay, signer or extension text, and cap its length.
-/// `char::is_control` misses format characters such as U+202E, and line separators and
-/// blank-rendering fillers.
 #[cfg(not(feature = "ssr"))]
 pub(crate) fn sanitize_remote_text(text: &str) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{AD}'
-                        | '\u{061C}'
-                        | '\u{115F}'
-                        | '\u{1160}'
-                        | '\u{180E}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}'
-                        | '\u{3164}'
-                        | '\u{FEFF}'
-                        | '\u{FFA0}'
-                        | '\u{FFF9}'..='\u{FFFB}'
-                        | '\u{E0000}'..='\u{E007F}'
-                )
-        })
+        .filter(|c| !c.is_control() && !INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(c)))
         .take(MAX_REMOTE_TEXT_CHARS)
         .collect()
 }

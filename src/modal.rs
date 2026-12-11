@@ -14,8 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::platform::{Os, Platform, effective_rp_id, passkey_option_visible, prf_capability};
 use crate::signers::{
     BunkerSession, Nip07Handle, PasskeySession, PendingPasskey, RawKeySession, ReadOnlyHandle,
-    auth_url_host, current_auth_url, dismiss_auth_prompt, register_auth_presenter,
-    unregister_auth_presenter,
+    auth_url_host, current_auth_prompt_id, current_auth_url, dismiss_auth_prompt,
+    dismiss_auth_prompt_id, register_auth_presenter, unregister_auth_presenter,
 };
 use std::sync::Arc;
 
@@ -113,12 +113,50 @@ enum EscapeAction {
     Nothing,
 }
 
-const fn escape_action(open: bool, prompt_showing: bool) -> EscapeAction {
-    match (open, prompt_showing) {
-        (true, _) => EscapeAction::Close,
-        (false, true) => EscapeAction::DismissPrompt,
-        (false, false) => EscapeAction::Nothing,
+const fn escape_action(
+    composing: bool,
+    key_code: u32,
+    open: bool,
+    prompt_showing: bool,
+) -> EscapeAction {
+    match (composing || key_code == 229, open, prompt_showing) {
+        (false, true, _) => EscapeAction::Close,
+        (false, false, true) => EscapeAction::DismissPrompt,
+        (true, _, _) | (false, false, false) => EscapeAction::Nothing,
     }
+}
+
+/// Every mounted modal hears one Escape, and the first fixes the prompt it dismisses so the rest
+/// cannot take the next one.
+fn escape_prompt<E: PartialEq>(
+    last: &mut Option<(E, Option<String>)>,
+    event: E,
+    current: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some((seen, id)) = last
+        && *seen == event
+    {
+        return id.clone();
+    }
+    let id = current();
+    *last = Some((event, id.clone()));
+    id
+}
+
+thread_local! {
+    static ESCAPE_PROMPT: core::cell::RefCell<Option<(web_sys::KeyboardEvent, Option<String>)>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// A press that began on the panel and ended on the backdrop clicks their common ancestor, the backdrop.
+const fn backdrop_closes(pressed_on_backdrop: bool, clicked_on_backdrop: bool) -> bool {
+    pressed_on_backdrop && clicked_on_backdrop
+}
+
+/// Enter that confirms an IME candidate must not submit. Safari reports that Enter with
+/// `isComposing` false and `keyCode` 229.
+fn enter_submits(key: &str, composing: bool, key_code: u32) -> bool {
+    !(composing || key_code == 229) && key == "Enter"
 }
 
 fn has_more_options(methods: &[LoginMethod]) -> bool {
@@ -324,12 +362,34 @@ pub fn NostrAuthModal(
         );
     }
 
+    let pressed_on_backdrop = StoredValue::new(false);
+    let backdrop_press = move |e: leptos::ev::PointerEvent| {
+        pressed_on_backdrop.set_value(e.target() == e.current_target());
+    };
+    let backdrop_click = move |e: leptos::ev::MouseEvent| {
+        let pressed = pressed_on_backdrop.get_value();
+        pressed_on_backdrop.set_value(false);
+        backdrop_closes(pressed, e.target() == e.current_target())
+    };
+
     let _ = use_event_listener(use_window(), leptos::ev::keydown, {
         move |e| {
             if e.key() == "Escape" && config.get_value().close_on_escape {
-                match escape_action(open.get_untracked(), untrack(current_auth_url).is_some()) {
+                match escape_action(
+                    e.is_composing(),
+                    e.key_code(),
+                    open.get_untracked(),
+                    untrack(current_auth_url).is_some(),
+                ) {
                     EscapeAction::Close => close(),
-                    EscapeAction::DismissPrompt => dismiss_auth_prompt(),
+                    EscapeAction::DismissPrompt => {
+                        let id = ESCAPE_PROMPT.with_borrow_mut(|last| {
+                            escape_prompt(last, e.clone(), current_auth_prompt_id)
+                        });
+                        if let Some(id) = id {
+                            dismiss_auth_prompt_id(&id);
+                        }
+                    }
                     EscapeAction::Nothing => {}
                 }
             }
@@ -341,11 +401,10 @@ pub fn NostrAuthModal(
             <Show when=move || open.get()>
                 <div
                     data-nostr-backdrop=""
-                    on:click={
-                        move |_| {
-                            if config.get_value().close_on_backdrop_click {
-                                close();
-                            }
+                    on:pointerdown=backdrop_press
+                    on:click=move |e| {
+                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
+                            close();
                         }
                     }
                 >
@@ -447,12 +506,13 @@ pub fn NostrAuthModal(
                     </div>
                 </div>
             </Show>
-            // Challenges often arrive at signing and at restore, with the modal closed
+            // Approval links arrive at signing and restore too, while the modal is closed
             <Show when=move || !open.get() && current_auth_url().is_some()>
                 <div
                     data-nostr-backdrop=""
-                    on:click=move |_| {
-                        if config.get_value().close_on_backdrop_click {
+                    on:pointerdown=backdrop_press
+                    on:click=move |e| {
+                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
                             dismiss_auth_prompt();
                         }
                     }
@@ -486,26 +546,46 @@ fn approval_click_armed(shown_at_ms: f64, now_ms: f64) -> bool {
     now_ms - shown_at_ms >= AUTH_LINK_ARM_MS
 }
 
+/// A link without `href` cannot be opened by a middle click or a context-menu choice.
+fn approval_href(armed: bool, url: &str) -> Option<String> {
+    armed.then(|| url.to_owned())
+}
+
+fn arm_if_current(generation: StoredValue<u32>, mine: u32, set_armed: WriteSignal<bool>) {
+    if generation.try_get_value() == Some(mine) {
+        set_armed.try_set(true);
+    }
+}
+
 /// The signer's approval link. A click link, never a popup, with the full URL as its text, because
 /// a hostile signer can send a phishing link.
 #[component]
 fn AuthUrlPrompt() -> impl IntoView {
     let shown_at = StoredValue::new(f64::INFINITY);
+    let (armed, set_armed) = signal(false);
+    let generation = StoredValue::new(0_u32);
     Effect::new(move |_| {
         if current_auth_url().is_some() {
             shown_at.set_value(js_sys::Date::now());
+            set_armed.set(false);
+            generation.update_value(|g| *g = g.wrapping_add(1));
+            let mine = generation.get_value();
+            set_timeout(
+                move || arm_if_current(generation, mine, set_armed),
+                core::time::Duration::from_secs_f64(AUTH_LINK_ARM_MS / 1000.0),
+            );
         }
     });
     view! {
         {move || current_auth_url().map(|url| {
-            let href = url.clone();
             let host = auth_url_host(&url);
+            let shown = url.clone();
             view! {
                 <div data-nostr-auth-prompt="">
                     <p>"Your remote signer asks you to approve a pending request"</p>
                     {host.map(|host| view! { <p>"Approve at " <strong>{host}</strong></p> })}
                     <a
-                        href=href
+                        href=move || approval_href(armed.get(), &shown)
                         on:click=move |e| {
                             if !approval_click_armed(shown_at.get_value(), js_sys::Date::now()) {
                                 e.prevent_default();
@@ -813,6 +893,7 @@ fn StepBunker(
     let (uri, set_uri) = secret_signal();
     let (loading, set_loading) = signal(false);
     let timeout = config.bunker_timeout_secs;
+    let perms = StoredValue::new(config.bunker_perms);
 
     let connect = move || {
         if loading.get_untracked() {
@@ -825,8 +906,9 @@ fn StepBunker(
         }
         set_error.set(None);
         set_loading.set(true);
+        let perms = perms.get_value();
         attempt.spawn(async move {
-            match BunkerSession::connect(&uri_val, timeout).await {
+            match BunkerSession::connect_with_perms(&uri_val, timeout, &perms).await {
                 Ok(session) => {
                     set_loading.set(false);
                     on_auth.run(AuthResult::Bunker(Box::new(session)));
@@ -878,7 +960,7 @@ fn StepBunker(
                 prop:value=move || uri.get()
                 on:keydown={
                     move |e: web_sys::KeyboardEvent| {
-                        if e.key() == "Enter" { connect(); }
+                        if enter_submits(&e.key(), e.is_composing(), e.key_code()) { connect(); }
                     }
                 }
             />
@@ -971,7 +1053,6 @@ fn StepPasskey(
                 <button
                     on:click=move |_| {
                         let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
-                        // `None`: a discoverable login, where the browser offers every stored passkey.
                         await_ceremony(PasskeySession::begin_authenticate(&rp, None), false);
                     }
                 >
@@ -1008,20 +1089,20 @@ fn StepReadOnly(
             <div
                 data-nostr-warning=""
             >
-                "Never paste a secret key here. Only a public key belongs in this field. About half of all 64-character hex secret keys are also valid public keys, so a mistake cannot always be detected. Anything rejected is cleared from this field."
+                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
             </div>
 
             <input
                 type="text"
-                placeholder="npub1... or nprofile1... or 64-char hex"
+                placeholder="npub1... or nprofile1..."
                 autocomplete="off"
                 spellcheck="false"
                 data-nostr-input="pubkey"
-                aria-label="Public key (npub, nprofile, or hex)"
+                aria-label="Public key (npub or nprofile)"
                 on:input=move |e| replace_secret(set_input, event_target_value(&e))
                 prop:value=move || input.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if e.key() == "Enter" { submit(); }
+                    if enter_submits(&e.key(), e.is_composing(), e.key_code()) { submit(); }
                 }
             />
 
@@ -1077,7 +1158,7 @@ fn PasswordInput(
             on:input=move |e| replace_secret(set_password, event_target_value(&e))
             prop:value=move || password.get()
             on:keydown=move |e: web_sys::KeyboardEvent| {
-                if e.key() == "Enter" { on_submit(); }
+                if enter_submits(&e.key(), e.is_composing(), e.key_code()) { on_submit(); }
             }
         />
     }
@@ -1368,7 +1449,7 @@ fn StepRawNsec(
                 on:input=move |e| replace_secret(set_nsec, event_target_value(&e))
                 prop:value=move || nsec.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if e.key() == "Enter" { import(); }
+                    if enter_submits(&e.key(), e.is_composing(), e.key_code()) { import(); }
                 }
             />
             <button
@@ -1391,7 +1472,9 @@ mod tests {
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
 
     fn read_only() -> AuthResult {
-        AuthResult::ReadOnly(USER.parse().unwrap())
+        AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: nostr::key::PublicKey::from_hex(USER).unwrap(),
+        })
     }
 
     #[test]
@@ -1483,10 +1566,67 @@ mod tests {
 
     #[test]
     fn escape_action_table() {
-        assert_eq!(escape_action(true, false), EscapeAction::Close);
-        assert_eq!(escape_action(true, true), EscapeAction::Close);
-        assert_eq!(escape_action(false, true), EscapeAction::DismissPrompt);
-        assert_eq!(escape_action(false, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(false, 0, true, false), EscapeAction::Close);
+        assert_eq!(escape_action(false, 0, true, true), EscapeAction::Close);
+        assert_eq!(
+            escape_action(false, 0, false, true),
+            EscapeAction::DismissPrompt
+        );
+        assert_eq!(escape_action(false, 0, false, false), EscapeAction::Nothing);
+    }
+
+    #[test]
+    fn backdrop_closes_only_when_the_press_started_there() {
+        assert!(backdrop_closes(true, true));
+        assert!(!backdrop_closes(false, true));
+        assert!(!backdrop_closes(true, false));
+    }
+
+    #[test]
+    fn ime_composition_keys_do_nothing() {
+        assert_eq!(escape_action(true, 0, true, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(true, 0, false, true), EscapeAction::Nothing);
+        assert!(enter_submits("Enter", false, 0));
+        assert!(!enter_submits("Enter", true, 0));
+        assert!(!enter_submits("a", false, 0));
+        assert_eq!(
+            escape_action(false, 229, true, false),
+            EscapeAction::Nothing
+        );
+        assert!(!enter_submits("Enter", false, 229));
+    }
+
+    #[test]
+    fn one_escape_dismisses_one_prompt() {
+        let mut last = None;
+        let first = escape_prompt(&mut last, 5_u32, || Some("a".to_owned()));
+        let second = escape_prompt(&mut last, 5_u32, || Some("b".to_owned()));
+        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(second.as_deref(), Some("a"));
+        let next = escape_prompt(&mut last, 6_u32, || Some("b".to_owned()));
+        assert_eq!(next.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn arming_after_the_prompt_unmounts_does_not_panic() {
+        let owner = Owner::new();
+        let (generation, set_armed, armed) = owner.with(|| {
+            let (armed, set_armed) = signal(false);
+            (StoredValue::new(1_u32), set_armed, armed)
+        });
+        owner.with(|| arm_if_current(generation, 1, set_armed));
+        assert!(armed.get_untracked());
+        drop(owner);
+        arm_if_current(generation, 1, set_armed);
+    }
+
+    #[test]
+    fn approval_link_has_no_href_until_armed() {
+        assert_eq!(approval_href(false, "https://s.example/a"), None);
+        assert_eq!(
+            approval_href(true, "https://s.example/a").as_deref(),
+            Some("https://s.example/a")
+        );
     }
 
     #[test]
@@ -1549,6 +1689,34 @@ mod tests {
             view! { <StepMethodSelect platform=platform config=config set_step=set_step locked=Signal::stored(None) /> }
                 .to_html()
         })
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn all_lists_methods_in_the_order_the_modal_shows_them() {
+        let owner = Owner::new();
+        let mut reversed = LoginMethod::all();
+        reversed.reverse();
+        let html = owner.with(|| {
+            let (platform, _) = signal(Platform {
+                os: Os::Other,
+                has_nostr_extension: true,
+                supports_webauthn: true,
+            });
+            let (_, set_step) = signal(ModalStep::MethodSelect);
+            let config = NostrAuthConfig {
+                allowed_methods: reversed,
+                ..NostrAuthConfig::default()
+            };
+            view! { <StepMethodSelect platform=platform config=config set_step=set_step locked=Signal::stored(None) /> }
+                .to_html()
+        });
+        let positions: Vec<_> = LoginMethod::all()
+            .into_iter()
+            .map(|m| html.find(&format!("Login with {}", m.name())))
+            .collect();
+        assert!(positions.iter().all(Option::is_some), "{positions:?}");
+        assert!(positions.is_sorted(), "{positions:?}");
     }
 
     #[cfg(feature = "ssr")]
@@ -1785,14 +1953,11 @@ mod tests {
         assert!(html.contains("data-nostr-warning"), "{html}");
         assert!(
             html.contains(
-                "Never paste a secret key here. Only a public key belongs in this field. About half of all 64-character hex secret keys are also valid public keys, so a mistake cannot always be detected. "
+                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
             ),
             "{html}"
         );
-        assert!(
-            html.contains("Anything rejected is cleared from this field."),
-            "{html}"
-        );
+        assert!(!html.contains("About half"), "{html}");
     }
 
     #[cfg(feature = "ssr")]
@@ -1837,6 +2002,25 @@ mod wasm_tests {
     use super::*;
     use crate::signers::memory_probe::{matches, sentinel};
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+    #[wasm_bindgen_test]
+    fn distinct_keydown_events_each_dismiss_one_prompt() {
+        use wasm_bindgen::JsCast as _;
+        let keydown = || -> web_sys::KeyboardEvent {
+            js_sys::eval("new Event('keydown')")
+                .unwrap()
+                .unchecked_into()
+        };
+        let (a, b) = (keydown(), keydown());
+        let mut last = None;
+        let first = escape_prompt(&mut last, a.clone(), || Some("a".to_owned()));
+        let again = escape_prompt(&mut last, a, || Some("b".to_owned()));
+        let second = escape_prompt(&mut last, b, || Some("b".to_owned()));
+        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(again.as_deref(), Some("a"));
+        assert_eq!(second.as_deref(), Some("b"));
+    }
 
     #[wasm_bindgen_test]
     fn take_secret_wipes_buffer_on_drop() {

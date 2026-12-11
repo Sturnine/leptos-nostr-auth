@@ -1,7 +1,7 @@
 use nostr::key::{Keys, PublicKey};
 use nostr::types::RelayUrl;
 
-use crate::types::NostrAuthError;
+use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
 /// An established NIP-46 remote signing session.
 ///
@@ -29,6 +29,8 @@ pub struct BunkerSession {
     /// stored session is built from the session's own signer key and relays, not from this field.
     pub bunker_uri: String,
     timeout_secs: u32,
+    /// Sent only by the pairing `connect`.
+    perms: String,
     client_keys: Keys,
     remote_pubkey: PublicKey,
     /// Relays to try, working relay first.
@@ -59,9 +61,24 @@ impl BunkerSession {
     /// Returns an error when called with SSR features, when connection fails,
     /// or when given a `nostrconnect://` URI (client-initiated pairing is not
     /// yet supported). Returns [`NostrAuthError::BunkerAuthRequired`] when the signer asks for
-    /// approval and no modal is mounted to show the link when the timeout fires.
+    /// approval and no modal is mounted to show the link when the timeout fires. A relay that
+    /// refuses the connection request is [`NostrAuthError::BunkerRelayRefused`].
     pub async fn connect(uri: &str, timeout_secs: u32) -> Result<Self, NostrAuthError> {
-        imp::connect(uri, timeout_secs).await
+        Self::connect_with_perms(uri, timeout_secs, DEFAULT_BUNKER_PERMS).await
+    }
+
+    /// [`BunkerSession::connect`] requesting `perms` from the signer, the comma-separated NIP-46
+    /// permission list of [`crate::types::NostrAuthConfig::bunker_perms`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`BunkerSession::connect`].
+    pub async fn connect_with_perms(
+        uri: &str,
+        timeout_secs: u32,
+        perms: &str,
+    ) -> Result<Self, NostrAuthError> {
+        imp::connect(uri, timeout_secs, perms).await
     }
 
     /// Reconnect a previously-authorized session without the bunker's original pairing secret.
@@ -113,10 +130,12 @@ impl BunkerSession {
     /// Returns an error when called with SSR features or when signing fails. Returns
     /// [`NostrAuthError::BunkerAuthRequired`] when the signer asks for approval and no modal is
     /// mounted to show the link, and [`NostrAuthError::BunkerSessionClosed`] once the session was
-    /// closed. The request and the returned event follow the contract on
+    /// closed. A relay that refuses the request is [`NostrAuthError::BunkerRelayRefused`]. The
+    /// request and the returned event follow the contract on
     /// [`crate::AuthResult::sign_event`]: a returned event from another key is
     /// [`NostrAuthError::SignerKeyMismatch`], and any other refusal is
-    /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`].
+    /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`]. A request too large to
+    /// send, or whose answer would be, is [`NostrAuthError::SigningFailed`] before anything is sent.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
         imp::sign_event(self, event_json).await
     }
@@ -136,9 +155,11 @@ impl BunkerSession {
     /// answers with something malformed; a refusal's text is the signer's, sanitized and capped.
     /// [`NostrAuthError::BunkerSessionClosed`] once closed, for a valid peer.
     /// [`NostrAuthError::BunkerAuthRequired`] when the signer asks for approval and no modal is
-    /// mounted to show the link, and [`NostrAuthError::BunkerTimeout`] or
-    /// [`NostrAuthError::BunkerConnectionFailed`] for a transport failure. With SSR features a valid
-    /// `peer` gets [`NostrAuthError::EncryptionUnavailable`].
+    /// mounted to show the link, [`NostrAuthError::BunkerRelayRefused`] when the relay refuses the
+    /// request, and [`NostrAuthError::BunkerTimeout`] or [`NostrAuthError::BunkerConnectionFailed`]
+    /// for a transport failure. A request too large to send, or whose answer would be, is
+    /// [`NostrAuthError::EncryptionFailed`] before anything is sent. With SSR features a valid `peer`
+    /// gets [`NostrAuthError::EncryptionUnavailable`].
     pub async fn nip44_encrypt(
         &self,
         peer: &PublicKey,
@@ -207,6 +228,24 @@ pub fn dismiss_auth_prompt() {
     imp::dismiss_auth_prompt();
 }
 
+/// Read without tracking.
+#[cfg_attr(
+    feature = "ssr",
+    expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
+)]
+pub fn current_auth_prompt_id() -> Option<String> {
+    imp::current_auth_prompt_id()
+}
+
+/// Stop showing one approval link, whatever else is on show. Its request continues until its deadline.
+#[cfg_attr(
+    feature = "ssr",
+    expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
+)]
+pub fn dismiss_auth_prompt_id(id: &str) {
+    imp::dismiss_auth_prompt_id(id);
+}
+
 #[cfg_attr(
     feature = "ssr",
     expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
@@ -245,10 +284,11 @@ mod imp {
     use crate::signers::event_contract::{checked_event, prepare};
     use crate::signers::nip46_protocol::{
         AUTH_URL_TIMEOUT_SECS, AttemptLog, BunkerTarget, DeadlineAction, Effect, Handshake,
-        HttpsUrl, Inflight, MAX_FRAME_CHARS, Peer, PromptList, RECONNECT_CANCELLED, ReconnectGate,
-        ReconnectOutcome, ReconnectWaker, RpcFailure, connect_request, connect_result, event_frame,
-        needs_connect, nip44_result, parse_bunker_uri, persisted_uri, public_key_result,
-        request_event, request_message, rotate_to_front, signed_event_result, subscribe_frame,
+        HttpsUrl, Inflight, MAX_FRAME_CHARS, Overlay, Peer, PromptList, RECONNECT_CANCELLED,
+        ReconnectGate, ReconnectOutcome, ReconnectWaker, RpcFailure, connect_request,
+        connect_result, event_frame, message_too_large, needs_connect, nip44_result,
+        parse_bunker_uri, persisted_uri, public_key_result, request_event, request_message,
+        rotate_to_front, signed_event_result, subscribe_frame,
     };
     use crate::types::NostrAuthError;
 
@@ -274,6 +314,14 @@ mod imp {
 
     pub(super) fn dismiss_auth_prompt() {
         PROMPTS.with(|prompts| prompts.update(PromptList::remove_current));
+    }
+
+    pub(super) fn current_auth_prompt_id() -> Option<String> {
+        PROMPTS.with(|prompts| prompts.with_untracked(|list| list.current_id().map(str::to_owned)))
+    }
+
+    pub(super) fn dismiss_auth_prompt_id(id: &str) {
+        remove_prompt(id);
     }
 
     pub(super) fn register_auth_presenter() {
@@ -476,7 +524,6 @@ mod imp {
         let _ = ws.close();
     }
 
-    /// Run what a relay frame or a lost socket caused, after the `Inflight` borrow has ended.
     fn run_effects(effects: Vec<Effect<RpcWaker>>, ws: Option<&web_sys::WebSocket>) {
         for effect in effects {
             match effect {
@@ -491,15 +538,27 @@ mod imp {
         }
     }
 
+    fn page_overlay() -> Overlay {
+        // `web_sys` panics off wasm, where native tests reach restore.
+        if !cfg!(target_arch = "wasm32") {
+            return Overlay::None;
+        }
+        web_sys::window()
+            .and_then(|w| w.location().hostname().ok())
+            .map_or(Overlay::None, |host| Overlay::of_hostname(&host))
+    }
+
     pub(super) async fn connect(
         uri: &str,
         timeout_secs: u32,
+        perms: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
-        let target = parse_bunker_uri(uri)?;
+        let target = parse_bunker_uri(uri, page_overlay())?;
         let handshake = Handshake::Pair {
             secret: target.secret.clone(),
         };
-        BunkerSession::connect_with_keys(target, timeout_secs, Keys::generate(), handshake).await
+        BunkerSession::connect_with_keys(target, timeout_secs, perms, Keys::generate(), handshake)
+            .await
     }
 
     pub(super) fn close(session: &BunkerSession) {
@@ -513,10 +572,11 @@ mod imp {
     ) -> Result<BunkerSession, NostrAuthError> {
         let secret_key = SecretKey::from_hex(client_secret_hex)
             .map_err(|e| NostrAuthError::BunkerConnectionFailed(e.to_string()))?;
-        let target = parse_bunker_uri(uri_without_secret)?;
+        let target = parse_bunker_uri(uri_without_secret, page_overlay())?;
         BunkerSession::connect_with_keys(
             target,
             timeout_secs,
+            "",
             Keys::new(secret_key),
             Handshake::Restore,
         )
@@ -544,33 +604,67 @@ mod imp {
     const PROOF_KIND: u16 = 29_421;
     const PROOF_FAILED: &str = "the remote signer did not prove it holds this account's key";
 
+    /// One attempt shared by concurrent callers. `ready` is the fast path and is rechecked on every
+    /// pass, so a caller whose leader was cancelled leads itself or takes what another attempt
+    /// left, however many leaders in a row are cancelled. `adopt` reads the result a successful
+    /// leader left behind. A `wait_secs` bounds a follower's wait.
+    async fn single_flight<T, Fut>(
+        gate: &ConnectLock,
+        closed: &Cell<bool>,
+        wait_secs: Option<u32>,
+        ready: impl Fn() -> Option<T>,
+        adopt: impl Fn() -> Result<T, NostrAuthError>,
+        lead: impl Fn() -> Fut,
+    ) -> Result<T, NostrAuthError>
+    where
+        Fut: Future<Output = Result<T, NostrAuthError>>,
+    {
+        loop {
+            if closed.get() {
+                return Err(closed_error());
+            }
+            if let Some(value) = ready() {
+                return Ok(value);
+            }
+            let (woken, slot, waker) = wake_pair();
+            if let Some(attempt) = gate.join(waker) {
+                let result = lead().await;
+                attempt.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                return result;
+            }
+            if let Some(secs) = wait_secs {
+                let timer = RpcTimer::start(secs);
+                let _ = JsFuture::from(Promise::race(&Array::of2(&woken, timer.fired()))).await;
+            } else {
+                let _ = JsFuture::from(woken).await;
+            }
+            let outcome = slot.borrow_mut().take();
+            if closed.get() {
+                return Err(closed_error());
+            }
+            match outcome {
+                None => return Err(NostrAuthError::BunkerTimeout),
+                Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
+                    if m == RECONNECT_CANCELLED => {}
+                Some(Err(e)) => return Err(e),
+                Some(Ok(())) => return adopt(),
+            }
+        }
+    }
+
     /// A public key is public, so `get_public_key` proves nothing; NIP-44 waits for a checked
     /// signature. Concurrent callers share one challenge, so a signer that prompts per request asks
     /// once.
     async fn ensure_proven(session: &BunkerSession) -> Result<(), NostrAuthError> {
-        if session.conn.closed.get() {
-            return Err(closed_error());
-        }
-        for _ in 0..3 {
-            if session.conn.proven.get() {
-                return Ok(());
-            }
-            let (woken, slot, waker) = wake_pair();
-            if let Some(lead) = session.conn.proof_lock.join(waker) {
-                let result = prove(session).await;
-                lead.finish(result.clone());
-                return result;
-            }
-            let _ = JsFuture::from(woken).await;
-            let outcome = slot.borrow_mut().take();
-            match outcome {
-                Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
-                    if m == RECONNECT_CANCELLED => {}
-                Some(outcome) => return outcome,
-                None => {}
-            }
-        }
-        Err(NostrAuthError::EncryptionFailed(PROOF_FAILED.into()))
+        single_flight(
+            &session.conn.proof_lock,
+            &session.conn.closed,
+            None,
+            || session.conn.proven.get().then_some(()),
+            || Ok(()),
+            || prove(session),
+        )
+        .await
     }
 
     async fn prove(session: &BunkerSession) -> Result<(), NostrAuthError> {
@@ -593,11 +687,32 @@ mod imp {
         }
     }
 
+    /// The same size check `send_on` applies, run first so no proof is asked for a refused call.
+    fn refuse_oversize(
+        session: &BunkerSession,
+        request: &NostrConnectRequest,
+    ) -> Result<(), RpcFailure> {
+        let message = request_message(generate_request_id(), request, &session.perms);
+        if message_too_large(&message) {
+            Err(RpcFailure::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) async fn nip44_encrypt(
         session: &BunkerSession,
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, NostrAuthError> {
+        refuse_oversize(
+            session,
+            &NostrConnectRequest::Nip44Encrypt {
+                public_key: *peer,
+                text: plaintext.to_owned(),
+            },
+        )
+        .map_err(RpcFailure::into_encryption_error)?;
         ensure_proven(session).await?;
         let request = NostrConnectRequest::Nip44Encrypt {
             public_key: *peer,
@@ -615,6 +730,14 @@ mod imp {
         peer: &PublicKey,
         ciphertext: &str,
     ) -> Result<String, NostrAuthError> {
+        refuse_oversize(
+            session,
+            &NostrConnectRequest::Nip44Decrypt {
+                public_key: *peer,
+                ciphertext: ciphertext.to_owned(),
+            },
+        )
+        .map_err(RpcFailure::into_encryption_error)?;
         ensure_proven(session).await?;
         let request = NostrConnectRequest::Nip44Decrypt {
             public_key: *peer,
@@ -631,6 +754,7 @@ mod imp {
         async fn connect_with_keys(
             target: BunkerTarget,
             timeout_secs: u32,
+            perms: &str,
             client_keys: Keys,
             handshake: Handshake,
         ) -> Result<Self, NostrAuthError> {
@@ -645,6 +769,7 @@ mod imp {
                 public_key: remote,
                 bunker_uri: String::new(),
                 timeout_secs,
+                perms: perms.to_owned(),
                 client_keys,
                 remote_pubkey: remote,
                 relays: relays.clone(),
@@ -699,55 +824,30 @@ mod imp {
             Ok((public_key, attempt.disarm()))
         }
 
-        /// Concurrent callers serialize on `connect_lock`: only the first caller
-        /// actually reconnects; subsequent callers wait for that attempt's outcome instead of each
-        /// opening their own socket (which would orphan all but one in-flight RPC until timeout).
+        /// Concurrent callers share one reconnect, because a socket each would orphan all but one
+        /// in-flight RPC until timeout.
         /// A follower waits as long as the leader can take: one open per relay.
         async fn ensure_ws(&self) -> Result<web_sys::WebSocket, NostrAuthError> {
-            if self.conn.closed.get() {
-                return Err(closed_error());
-            }
-            let current = self.conn.ws.borrow().clone();
-            let must_reconnect = self.conn.inflight.borrow().must_reconnect();
-            if let Some(ws) = current
-                && ws.ready_state() == web_sys::WebSocket::OPEN
-                && !must_reconnect
-            {
-                return Ok(ws);
-            }
-
             let rounds = u32::try_from(self.relays.len()).unwrap_or(u32::MAX);
             let wait_secs = self.timeout_secs.saturating_mul(rounds).saturating_add(1);
-            for _ in 0..3 {
-                let (woken, slot, waker) = wake_pair();
-                if let Some(lead) = self.conn.connect_lock.join(waker) {
-                    let result = self.do_reconnect().await;
-                    lead.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
-                    return result;
-                }
-
-                let timer = RpcTimer::start(wait_secs);
-                let race = Promise::race(&Array::of2(&woken, timer.fired()));
-                let _ = JsFuture::from(race).await;
-                let outcome = slot.borrow_mut().take();
-                if self.conn.closed.get() {
-                    return Err(closed_error());
-                }
-                match outcome {
-                    None => return Err(NostrAuthError::BunkerTimeout),
-                    Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
-                        if m == RECONNECT_CANCELLED => {}
-                    Some(Err(e)) => return Err(e),
-                    Some(Ok(())) => {
-                        return self.conn.ws.borrow().as_ref().cloned().ok_or_else(|| {
-                            NostrAuthError::BunkerConnectionFailed("reconnect failed".into())
-                        });
-                    }
-                }
-            }
-            Err(NostrAuthError::BunkerConnectionFailed(
-                RECONNECT_CANCELLED.into(),
-            ))
+            single_flight(
+                &self.conn.connect_lock,
+                &self.conn.closed,
+                Some(wait_secs),
+                || {
+                    let ws = self.conn.ws.borrow().clone()?;
+                    (ws.ready_state() == web_sys::WebSocket::OPEN
+                        && !self.conn.inflight.borrow().must_reconnect())
+                    .then_some(ws)
+                },
+                || {
+                    self.conn.ws.borrow().as_ref().cloned().ok_or_else(|| {
+                        NostrAuthError::BunkerConnectionFailed("reconnect failed".into())
+                    })
+                },
+                || self.do_reconnect(),
+            )
+            .await
         }
 
         /// Only called from `ensure_ws`, which serializes concurrent callers.
@@ -893,14 +993,13 @@ mod imp {
                 )));
             }
             let id = generate_request_id();
-            let message = request_message(id.clone(), request);
+            let message = request_message(id.clone(), request, &self.perms);
             let event = request_event(
                 &self.client_keys,
                 self.remote_pubkey,
                 &message,
                 now_timestamp(),
-            )
-            .ok_or(RpcFailure::Build)?;
+            )?;
 
             let (woken, slot, waker): (_, _, RpcWaker) = wake_pair();
             self.conn
@@ -922,7 +1021,11 @@ mod imp {
                     return outcome;
                 }
                 let mut inflight = self.conn.inflight.borrow_mut();
-                match inflight.on_deadline(&id, presenter_mounted()) {
+                let action = PROMPTS.with(|prompts| {
+                    prompts
+                        .with_untracked(|list| inflight.on_deadline(&id, presenter_mounted(), list))
+                });
+                match action {
                     DeadlineAction::Extend => wait_secs = AUTH_URL_TIMEOUT_SECS,
                     DeadlineAction::Timeout { signer_answered } => {
                         return Err(inflight.timeout_failure(signer_answered));
@@ -960,6 +1063,7 @@ mod imp {
                 public_key: client_keys.public_key(),
                 bunker_uri: String::new(),
                 timeout_secs: 1,
+                perms: String::new(),
                 remote_pubkey: Keys::generate().public_key(),
                 client_keys,
                 relays: relays.iter().map(|r| RelayUrl::parse(r).unwrap()).collect(),
@@ -989,6 +1093,111 @@ mod imp {
         }
 
         #[wasm_bindgen_test]
+        async fn oversize_request_fails_at_once_and_sends_nothing() {
+            test_ws::install();
+            let s = session_on(&["wss://ok.example"]);
+            s.ensure_ws().await.unwrap();
+            let ws = test_ws::sockets().get(0);
+            test_ws::take_sent(&ws);
+            let event = format!(
+                r#"{{"kind":1,"content":"{}","tags":[],"created_at":1700000000}}"#,
+                "a".repeat(70_000)
+            );
+            let err = s.sign_event(&event).await.unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::SigningFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        async fn unproven_session_with_a_socket() -> (BunkerSession, JsValue) {
+            test_ws::install();
+            let s = session_on(&["wss://ok.example"]);
+            s.ensure_ws().await.unwrap();
+            let ws = test_ws::sockets().get(0);
+            test_ws::take_sent(&ws);
+            (s, ws)
+        }
+
+        #[wasm_bindgen_test]
+        async fn oversize_nip44_encrypt_is_refused_before_the_proof_prompt() {
+            let (s, ws) = unproven_session_with_a_socket().await;
+            let peer = Keys::generate().public_key();
+            let err = nip44_encrypt(&s, &peer, &"a".repeat(40_961))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::EncryptionFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        #[wasm_bindgen_test]
+        async fn oversize_nip44_decrypt_is_refused_before_the_proof_prompt() {
+            let (s, ws) = unproven_session_with_a_socket().await;
+            let other = Keys::generate();
+            let ciphertext = nostr::nips::nip44::encrypt(
+                other.secret_key(),
+                &s.remote_pubkey,
+                "a".repeat(40_961),
+                nostr::nips::nip44::Version::V2,
+            )
+            .unwrap();
+            let err = nip44_decrypt(&s, &other.public_key(), &ciphertext)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::EncryptionFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        #[wasm_bindgen_test]
+        async fn pairing_sends_the_configured_perms() {
+            use futures::future::{Either, select};
+            test_ws::install();
+            let remote = Keys::generate();
+            let uri = format!(
+                "bunker://{}?relay=wss%3A%2F%2Fok.example",
+                remote.public_key().to_hex()
+            );
+            let mut pairing = Box::pin(BunkerSession::connect_with_perms(&uri, 1, "sign_event:1"));
+            let mut sent = Vec::new();
+            let frame = loop {
+                let Either::Right(_) = select(&mut pairing, Box::pin(test_ws::tick(1))).await
+                else {
+                    unreachable!("pairing settled with no signer answering");
+                };
+                if let Some(ws) = test_ws::sockets().iter().next() {
+                    sent.extend(test_ws::take_sent(&ws));
+                }
+                if let Some(frame) = sent.iter().find(|f| f.starts_with("[\"EVENT\"")) {
+                    break frame.clone();
+                }
+            };
+            let Ok(nostr::message::ClientMessage::Event(event)) =
+                nostr::message::ClientMessage::from_json(frame)
+            else {
+                unreachable!();
+            };
+            let plain = nostr::nips::nip44::decrypt(
+                remote.secret_key(),
+                &event.pubkey,
+                event.content.as_str(),
+            )
+            .unwrap();
+            let nostr::nips::nip46::NostrConnectMessage::Request { params, .. } =
+                nostr::nips::nip46::NostrConnectMessage::from_json(plain).unwrap()
+            else {
+                unreachable!();
+            };
+            assert_eq!(params.get(2).map(String::as_str), Some("sign_event:1"));
+        }
+
+        #[wasm_bindgen_test]
         async fn follower_survives_a_cancelled_leader() {
             use futures::FutureExt as _;
             test_ws::install();
@@ -1002,6 +1211,58 @@ mod imp {
                 follow.await.is_ok(),
                 "follower failed after its leader was dropped"
             );
+        }
+
+        async fn follow_three_cancelled_leaders<F, Fut>(
+            s: &Rc<BunkerSession>,
+            call: F,
+        ) -> futures::channel::oneshot::Receiver<Result<(), NostrAuthError>>
+        where
+            F: Fn(Rc<BunkerSession>) -> Fut,
+            Fut: Future<Output = Result<(), NostrAuthError>> + 'static,
+        {
+            use futures::FutureExt as _;
+            let mut leader = Box::pin(call(Rc::clone(s)));
+            assert!((&mut leader).now_or_never().is_none());
+            let mut follower = Box::pin(call(Rc::clone(s)));
+            assert!((&mut follower).now_or_never().is_none());
+            let (tx, rx) = futures::channel::oneshot::channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send(follower.await);
+            });
+            for _ in 0..2 {
+                drop(leader);
+                leader = Box::pin(call(Rc::clone(s)));
+                assert!((&mut leader).now_or_never().is_none());
+                test_ws::tick(0).await;
+            }
+            drop(leader);
+            rx
+        }
+
+        #[wasm_bindgen_test]
+        async fn ws_follower_leads_after_repeated_cancelled_leaders() {
+            test_ws::install();
+            let s = Rc::new(session_on(&["wss://ok.example"]));
+            let rx =
+                follow_three_cancelled_leaders(
+                    &s,
+                    |s| async move { s.ensure_ws().await.map(|_| ()) },
+                )
+                .await;
+            let outcome = rx.await.unwrap();
+            assert!(outcome.is_ok(), "follower gave up: {outcome:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn proof_follower_rechecks_proven_after_repeated_cancelled_leaders() {
+            test_ws::install();
+            let s = Rc::new(session_on(&["wss://ok.example"]));
+            let rx = follow_three_cancelled_leaders(&s, |s| async move { ensure_proven(&s).await })
+                .await;
+            s.conn.proven.set(true);
+            let outcome = rx.await.unwrap();
+            assert!(outcome.is_ok(), "follower gave up: {outcome:?}");
         }
     }
 }
@@ -1017,6 +1278,7 @@ mod imp {
     pub(super) async fn connect(
         _uri: &str,
         _timeout_secs: u32,
+        _perms: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
         Err(NostrAuthError::BunkerConnectionFailed(NOT_ON_SERVER.into()))
     }
@@ -1069,6 +1331,12 @@ mod imp {
 
     pub(super) const fn dismiss_auth_prompt() {}
 
+    pub(super) const fn current_auth_prompt_id() -> Option<String> {
+        None
+    }
+
+    pub(super) const fn dismiss_auth_prompt_id(_id: &str) {}
+
     pub(super) const fn register_auth_presenter() {}
 
     pub(super) const fn unregister_auth_presenter() {}
@@ -1094,6 +1362,7 @@ mod tests {
             public_key: client_keys.public_key(),
             bunker_uri: String::new(),
             timeout_secs: 1,
+            perms: String::new(),
             remote_pubkey: client_keys.public_key(),
             client_keys,
             relays: Vec::new(),
@@ -1269,6 +1538,24 @@ mod tests {
         assert!(!inflight.borrow().contains("a"));
         assert_eq!(current_auth_url(), None);
     }
+
+    #[test]
+    fn dismissing_by_id_leaves_the_others() {
+        imp::show_prompt(
+            "a".to_owned(),
+            parse_auth_url("https://s.example/a").unwrap(),
+        );
+        imp::show_prompt(
+            "b".to_owned(),
+            parse_auth_url("https://s.example/b").unwrap(),
+        );
+        assert_eq!(current_auth_prompt_id().as_deref(), Some("b"));
+        dismiss_auth_prompt_id("b");
+        dismiss_auth_prompt_id("b");
+        assert_eq!(current_auth_url().as_deref(), Some("https://s.example/a"));
+        dismiss_auth_prompt_id("a");
+        assert_eq!(current_auth_prompt_id(), None);
+    }
 }
 
 #[cfg(test)]
@@ -1284,6 +1571,7 @@ pub(super) mod server_tests {
             public_key: client_keys.public_key(),
             bunker_uri: String::new(),
             timeout_secs: 1,
+            perms: String::new(),
             remote_pubkey: client_keys.public_key(),
             client_keys,
             relays: Vec::new(),
@@ -1347,6 +1635,8 @@ pub(super) mod server_tests {
     fn prompt_facades_do_nothing_on_server() {
         register_auth_presenter();
         dismiss_auth_prompt();
+        dismiss_auth_prompt_id("a");
+        assert_eq!(current_auth_prompt_id(), None);
         unregister_auth_presenter();
         assert_eq!(current_auth_url(), None);
     }

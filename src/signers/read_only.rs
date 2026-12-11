@@ -11,23 +11,22 @@ pub struct ReadOnlyHandle {
     pub public_key: PublicKey,
 }
 
-/// Parses hex, `npub1...` or `nprofile1...`, and refuses a key off the curve. No error quotes the
+/// Parses `npub1...` or `nprofile1...`, and refuses a key off the curve. No error quotes the
 /// input.
 ///
-/// About half of all 64-character hex secret keys are also valid public keys, so a pasted hex secret
-/// cannot always be detected: such a value is accepted, and the modal shows and persists it as a
-/// public key.
+/// A 64-character hex paste is refused: about half of all hex secret keys are also valid public
+/// keys, so a pasted secret could not always be told apart.
 impl core::str::FromStr for ReadOnlyHandle {
     type Err = NostrAuthError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let input = input.trim();
-        let Some(public_key) = PublicKey::from_hex(input)
-            .ok()
-            .or_else(|| PublicKey::from_bech32(input).ok())
-        else {
+        if input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(NostrAuthError::HexPublicKey);
+        }
+        let Ok(public_key) = PublicKey::from_bech32(input) else {
             return Err(NostrAuthError::InvalidPublicKey(
-                "Expected npub1..., nprofile1..., or 64-char hex public key".into(),
+                "Expected npub1... or nprofile1...".into(),
             ));
         };
         if super::check_on_curve(&public_key).is_err() {
@@ -55,7 +54,8 @@ mod tests {
     }
 
     fn assert_rejected(input: &str) {
-        let Err(error @ NostrAuthError::InvalidPublicKey(_)) = input.parse::<ReadOnlyHandle>()
+        let Err(error @ (NostrAuthError::InvalidPublicKey(_) | NostrAuthError::HexPublicKey)) =
+            input.parse::<ReadOnlyHandle>()
         else {
             unreachable!("accepted or mistyped {input}");
         };
@@ -89,9 +89,15 @@ mod tests {
     }
 
     #[test]
-    fn readonly_accepts_on_curve_hex_secret() {
+    fn readonly_refuses_hex_key() {
         let secret = "0000000000000000000000000000000000000000000000000000000000000001";
-        let handle: ReadOnlyHandle = secret.parse().unwrap();
-        assert_eq!(handle.public_key.to_hex(), secret);
+        let Err(error) = secret.parse::<ReadOnlyHandle>() else {
+            unreachable!("hex accepted");
+        };
+        assert!(matches!(error, NostrAuthError::HexPublicKey));
+        assert_eq!(
+            error.to_string(),
+            "Paste an npub or nprofile, not a hex key."
+        );
     }
 }

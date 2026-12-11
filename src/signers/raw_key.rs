@@ -17,6 +17,16 @@ fn check_cost(encrypted: &EncryptedSecretKey) -> Result<(), NostrAuthError> {
 }
 
 pub fn parse_ncryptsec(ncryptsec: &str) -> Result<EncryptedSecretKey, NostrAuthError> {
+    let pasted = ncryptsec.trim();
+    if pasted
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nsec1"))
+        || (pasted.len() == 64 && pasted.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(NostrAuthError::InvalidNcryptsec(
+            "this is an unencrypted secret key; it was not used or kept".into(),
+        ));
+    }
     let encrypted = EncryptedSecretKey::from_bech32(ncryptsec)
         .map_err(|e| NostrAuthError::InvalidNcryptsec(e.to_string()))?;
     check_cost(&encrypted)?;
@@ -177,14 +187,14 @@ mod tests {
     use nostr::event::Event;
     use nostr::nips::nip19::ToBech32;
 
+    // The NIP-49 spec test vector.
     const CRYPTSEC: &str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p";
     const CRYPTSEC_PUBKEY: &str =
         "672a31bfc59d3f04548ec9b7daeeba2f61814e8ccc40448045007f5479f693a3";
 
     const SECRET_KEY_HEX: &str = "3501454135014541350145413501453fefb02227e449e57cf4d3a3ce05378683";
+    const UNENCRYPTED_KEY: &str = "this is an unencrypted secret key; it was not used or kept";
     const CAP_MESSAGE: &str = "this key's scrypt cost (log_n 19) is above the supported maximum of 18; re-encrypt it with a lower log_n";
-
-    // The NIP-49 spec test vector.
 
     fn over_cap() -> Vec<u8> {
         let mut bytes = EncryptedSecretKey::from_bech32(CRYPTSEC).unwrap().as_vec();
@@ -254,6 +264,25 @@ mod tests {
     fn decrypt_payload_malformed() {
         let r = decrypt_payload(&[2, 16, 0], "nostr");
         assert!(matches!(r, Err(NostrAuthError::InvalidNcryptsec(_))));
+    }
+
+    #[test]
+    fn parse_ncryptsec_names_unencrypted_key() {
+        let nsec = Keys::new(SecretKey::from_hex(SECRET_KEY_HEX).unwrap())
+            .secret_key()
+            .to_bech32()
+            .unwrap();
+        for pasted in [
+            nsec.as_str(),
+            &nsec.to_uppercase(),
+            SECRET_KEY_HEX,
+            &format!(" {SECRET_KEY_HEX}\n"),
+        ] {
+            let Err(NostrAuthError::InvalidNcryptsec(message)) = parse_ncryptsec(pasted) else {
+                unreachable!("accepted or mistyped");
+            };
+            assert_eq!(message, UNENCRYPTED_KEY);
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use nostr::nips::nip44;
 use nostr::nips::nip46::{
     NostrConnectMessage, NostrConnectMethod, NostrConnectRequest, NostrConnectUri, ResponseResult,
 };
-use nostr::types::url::RelayUrlScheme;
+use nostr::types::url::{Host, RelayUrlScheme};
 use nostr::types::{RelayUrl, Timestamp, Url};
 use serde::Deserialize;
 
@@ -23,9 +23,21 @@ pub(super) const MAX_BUNKER_RELAYS: usize = 5;
 /// Extra wait granted once to a request whose link a mounted modal can show.
 pub(super) const AUTH_URL_TIMEOUT_SECS: u32 = 300;
 pub(super) const SUBSCRIPTION_ID: &str = "nip46-persistent";
-pub(super) const CONNECT_PERMS: &str = "sign_event,get_public_key,nip44_encrypt,nip44_decrypt";
-/// A genuine response is at most about 88 KB of NIP-44 base64 plus its envelope.
-pub(super) const MAX_FRAME_CHARS: usize = 262_144;
+/// NIP-44's 2-byte length prefix holds at most 65,535 bytes. A longer plaintext needs the extended
+/// 6-byte prefix, which signers written before it cannot decrypt, so no request goes past it, nor
+/// any `sign_event` or `nip44_encrypt` answer.
+pub(super) const MAX_PLAINTEXT_BYTES: usize = 65_535;
+/// Longest `nip44_encrypt` text whose answer still fits in `MAX_PLAINTEXT_BYTES`.
+const MAX_NIP44_ENCRYPT_TEXT_BYTES: usize = 40_960;
+/// Longest `sign_event` request whose answer, the signed event, still fits in `MAX_PLAINTEXT_BYTES`.
+const MAX_SIGN_EVENT_BYTES: usize = MAX_PLAINTEXT_BYTES - 1024;
+/// Base64 of a maximal NIP-44 v2 payload: version, nonce, 2-byte length, padded plaintext, MAC.
+#[cfg(test)]
+const MAX_PAYLOAD_CHARS: usize = (1_usize + 32 + 2 + 65_536 + 32).div_ceil(3) * 4;
+/// Bounds the work a hostile frame can cause. The largest genuine answer is a `nip44_decrypt` of a
+/// 40,960-byte message of control characters, which JSON escapes six-fold into an extended-prefix
+/// payload of about 350 K chars.
+pub(super) const MAX_FRAME_CHARS: usize = 524_288;
 const MAX_AUTH_URL_BYTES: usize = 2048;
 
 const MALFORMED_RESPONSE: &str = "remote signer sent a malformed response";
@@ -34,6 +46,7 @@ const UNEXPECTED_RESULT: &str = "remote signer sent an unexpected result";
 /// Fixed text for a refused `auth_url`. It must never quote the URL.
 const REFUSED_AUTH_URL: &str = "remote signer sent an approval link that is not a safe https URL";
 const REQUEST_BUILD_FAILED: &str = "could not build the request";
+const REQUEST_TOO_LARGE: &str = "request is too large for a remote signer, so it was not sent";
 /// Fixed text for a socket that went away. A close carries nothing trusted.
 const SOCKET_LOST: &str = "relay connection lost";
 const SOCKET_REPLACED: &str = "relay connection replaced while this request was pending; the signer may still have received it, so check before retrying";
@@ -47,8 +60,39 @@ pub(super) struct BunkerTarget {
     pub(super) secret: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overlay {
+    None,
+    Onion,
+    I2p,
+}
+
+impl Overlay {
+    pub(super) fn of_hostname(hostname: &str) -> Self {
+        Self::suffix_of(hostname).unwrap_or(Self::None)
+    }
+
+    fn suffix_of(host: &str) -> Option<Self> {
+        let lowered = host.to_ascii_lowercase();
+        let host = lowered.strip_suffix('.').unwrap_or(&lowered);
+        if host.strip_suffix(".onion").is_some() {
+            Some(Self::Onion)
+        } else if host.strip_suffix(".i2p").is_some() {
+            Some(Self::I2p)
+        } else {
+            None
+        }
+    }
+
+    /// Tor and I2P encrypt the hop themselves, so `ws://` to a relay of the page's own overlay adds no exposure.
+    fn allows_plaintext(self, relay: &RelayUrl) -> bool {
+        self != Self::None
+            && matches!(relay.host(), Some(Host::Domain(host)) if Self::suffix_of(host) == Some(self))
+    }
+}
+
 /// Error texts are fixed, so they cannot quote the secret.
-pub(super) fn parse_bunker_uri(uri: &str) -> Result<BunkerTarget, NostrAuthError> {
+pub(super) fn parse_bunker_uri(uri: &str, origin: Overlay) -> Result<BunkerTarget, NostrAuthError> {
     if uri.starts_with("nostrconnect://") {
         return Err(NostrAuthError::InvalidBunkerUri(
             "nostrconnect:// (client-initiated pairing) is not yet supported — \
@@ -82,10 +126,9 @@ pub(super) fn parse_bunker_uri(uri: &str) -> Result<BunkerTarget, NostrAuthError
     if relays.is_empty() {
         return Err(NostrAuthError::InvalidBunkerUri("missing relay URL".into()));
     }
-    if relays
-        .iter()
-        .any(|r| r.scheme() == RelayUrlScheme::Ws && !r.is_localhost())
-    {
+    if relays.iter().any(|r| {
+        r.scheme() == RelayUrlScheme::Ws && !r.is_localhost() && !origin.allows_plaintext(r)
+    }) {
         return Err(NostrAuthError::InvalidBunkerUri(
             "relay must use wss://".into(),
         ));
@@ -154,7 +197,11 @@ pub(super) fn connect_request(handshake: &Handshake, remote: PublicKey) -> Nostr
 
 /// Build a request with our own id. Upstream's `request()` uses 32-bit ids, and its `Connect`
 /// params drop the requested permissions.
-pub(super) fn request_message(id: String, request: &NostrConnectRequest) -> NostrConnectMessage {
+pub(super) fn request_message(
+    id: String,
+    request: &NostrConnectRequest,
+    perms: &str,
+) -> NostrConnectMessage {
     let params = match request {
         NostrConnectRequest::Connect {
             remote_signer_public_key,
@@ -162,7 +209,7 @@ pub(super) fn request_message(id: String, request: &NostrConnectRequest) -> Nost
         } => vec![
             remote_signer_public_key.to_hex(),
             secret.clone().unwrap_or_default(),
-            CONNECT_PERMS.to_owned(),
+            perms.to_owned(),
         ],
         other => other.params(),
     };
@@ -173,6 +220,25 @@ pub(super) fn request_message(id: String, request: &NostrConnectRequest) -> Nost
     }
 }
 
+/// Refuses a request whose answer would need the extended NIP-44 prefix.
+fn answer_too_large(message: &NostrConnectMessage, plaintext_len: usize) -> bool {
+    let NostrConnectMessage::Request { method, params, .. } = message else {
+        return false;
+    };
+    match method {
+        NostrConnectMethod::SignEvent => plaintext_len > MAX_SIGN_EVENT_BYTES,
+        NostrConnectMethod::Nip44Encrypt => params
+            .get(1)
+            .is_some_and(|text| text.len() > MAX_NIP44_ENCRYPT_TEXT_BYTES),
+        _ => false,
+    }
+}
+
+pub(super) fn message_too_large(message: &NostrConnectMessage) -> bool {
+    let len = message.as_json().len();
+    len > MAX_PLAINTEXT_BYTES || answer_too_large(message, len)
+}
+
 /// Encrypt and sign a kind 24133 event. Takes the time as an argument because upstream's builder
 /// reads the system clock, which this crate must not reach on wasm.
 pub(super) fn request_event(
@@ -180,14 +246,13 @@ pub(super) fn request_event(
     remote: PublicKey,
     message: &NostrConnectMessage,
     created_at: Timestamp,
-) -> Option<Event> {
-    let content = nip44::encrypt(
-        keys.secret_key(),
-        &remote,
-        message.as_json(),
-        nip44::Version::V2,
-    )
-    .ok()?;
+) -> Result<Event, RpcFailure> {
+    if message_too_large(message) {
+        return Err(RpcFailure::TooLarge);
+    }
+    let plaintext = message.as_json();
+    let content = nip44::encrypt(keys.secret_key(), &remote, plaintext, nip44::Version::V2)
+        .map_err(|_unbuilt| RpcFailure::Build)?;
     UnsignedEvent::new(
         keys.public_key(),
         created_at,
@@ -196,7 +261,7 @@ pub(super) fn request_event(
         content,
     )
     .finalize(keys)
-    .ok()
+    .map_err(|_unbuilt| RpcFailure::Build)
 }
 
 pub(super) fn subscribe_frame(client: PublicKey) -> String {
@@ -244,6 +309,10 @@ impl PromptList {
 
     pub(super) fn remove_current(&mut self) {
         self.0.pop();
+    }
+
+    pub(super) fn current_id(&self) -> Option<&str> {
+        self.0.last().map(|(id, _)| id.as_str())
     }
 
     pub(super) fn current(&self) -> Option<&str> {
@@ -303,6 +372,8 @@ pub(super) enum RpcFailure {
     Malformed(&'static str),
     /// The request could not be built locally, which proves nothing about the socket.
     Build,
+    /// The request is over NIP-44's plaintext limit, so no signer could read it. Nothing was sent.
+    TooLarge,
     SessionClosed,
 }
 
@@ -338,6 +409,7 @@ impl fmt::Debug for RpcFailure {
             Self::Signer(text) => f.debug_tuple("Signer").field(text).finish(),
             Self::Malformed(text) => f.debug_tuple("Malformed").field(text).finish(),
             Self::Build => f.write_str("Build"),
+            Self::TooLarge => f.write_str("TooLarge"),
             Self::SessionClosed => f.write_str("SessionClosed"),
         }
     }
@@ -376,6 +448,7 @@ impl RpcFailure {
         match self {
             Self::Malformed(text) => NostrAuthError::SigningFailed(text.to_owned()),
             Self::Build => NostrAuthError::SigningFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::SigningFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::Signer(text) => NostrAuthError::SigningFailed(text),
             other => other.into_shared_error(),
         }
@@ -385,6 +458,7 @@ impl RpcFailure {
         match self {
             Self::Malformed(text) => NostrAuthError::EncryptionFailed(text.to_owned()),
             Self::Build => NostrAuthError::EncryptionFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::EncryptionFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::Signer(text) => NostrAuthError::EncryptionFailed(text),
             other => other.into_shared_error(),
         }
@@ -414,11 +488,12 @@ impl RpcFailure {
                 )
             }
             Self::Relay { reason, .. } => {
-                NostrAuthError::BunkerConnectionFailed(format!("relay refused: {reason}"))
+                NostrAuthError::BunkerRelayRefused { reason }
             }
             Self::Signer(text) => NostrAuthError::BunkerConnectionFailed(text),
             Self::Malformed(text) => NostrAuthError::BunkerConnectionFailed(text.to_owned()),
             Self::Build => NostrAuthError::BunkerConnectionFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::BunkerConnectionFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::SessionClosed => NostrAuthError::BunkerSessionClosed,
         }
     }
@@ -539,16 +614,16 @@ pub(super) enum Effect<W> {
     CloseSocket,
 }
 
-/// How a reconnect ended. Passed by value, so no error text has to survive a trip through JS.
 pub(super) type ReconnectOutcome = Result<(), NostrAuthError>;
 
 pub(super) trait ReconnectWaker {
     fn wake(self, outcome: ReconnectOutcome);
 }
 
-/// Serializes reconnects: the first caller leads, and the rest wait for its outcome.
+/// One shared attempt (a reconnect, or the signing proof): the first caller leads, the rest wait
+/// for its outcome.
 pub(super) struct ReconnectGate<W> {
-    /// `None` when no reconnect is running.
+    /// `None` when no attempt is running.
     followers: RefCell<Option<Vec<W>>>,
 }
 
@@ -895,8 +970,14 @@ impl<W> Inflight<W> {
     }
 
     /// Decide what a fired timer means. `presenter_mounted` is read at the timer rather than when
-    /// `auth_url` arrives, which covers a modal mounting during the wait.
-    pub(super) fn on_deadline(&mut self, id: &str, presenter_mounted: bool) -> DeadlineAction {
+    /// `auth_url` arrives, which covers a modal mounting during the wait. A link the user dismissed
+    /// is gone from `prompts`, and nothing is left to approve, so it counts as no presenter.
+    pub(super) fn on_deadline(
+        &mut self,
+        id: &str,
+        presenter_mounted: bool,
+        prompts: &PromptList,
+    ) -> DeadlineAction {
         let Some(entry) = self.entries.get_mut(id) else {
             return DeadlineAction::Timeout {
                 signer_answered: false,
@@ -907,7 +988,7 @@ impl<W> Inflight<W> {
                 signer_answered: false,
             };
         }
-        if !presenter_mounted {
+        if !presenter_mounted || !prompts.has(id) {
             return DeadlineAction::AuthRequired;
         }
         if entry.extended {
@@ -933,6 +1014,7 @@ mod tests {
     use super::*;
     use crate::signers::MAX_REMOTE_TEXT_CHARS;
     use crate::signers::event_contract::prepare;
+    use crate::types::DEFAULT_BUNKER_PERMS;
     use nostr::event::Tags;
 
     const ID: &str = "req-1";
@@ -1074,7 +1156,11 @@ mod tests {
         let client = Keys::generate();
         let remote = Keys::generate().public_key();
         let at = Timestamp::from_secs(AT);
-        let message = request_message("1".into(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            "1".into(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let ev = request_event(&client, remote, &message, at).unwrap();
         assert_eq!(ev.kind, Kind::NostrConnect);
         assert_eq!(ev.kind.as_u16(), 24133);
@@ -1094,7 +1180,11 @@ mod tests {
     fn wasm_nip46_event_signs_with_js_date_clock() {
         let client = Keys::generate();
         let remote = Keys::generate().public_key();
-        let message = request_message("1".into(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            "1".into(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let ev = request_event(
             &client,
             remote,
@@ -1169,7 +1259,11 @@ mod tests {
     }
 
     fn reflected(fx: &Fx) -> serde_json::Value {
-        let message = request_message(ID.to_owned(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            ID.to_owned(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let request = request_event(
             &fx.client,
             fx.remote.public_key(),
@@ -1203,7 +1297,11 @@ mod tests {
     #[test]
     fn rejects_request_shape_from_real_signer() {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
-        let plaintext = request_message(ID.to_owned(), &NostrConnectRequest::GetPublicKey);
+        let plaintext = request_message(
+            ID.to_owned(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let event = fx.signed(&plaintext.as_json());
         assert_dropped(&mut fx, &frame(&event));
     }
@@ -1311,10 +1409,107 @@ mod tests {
         request_event(
             &fx.client,
             fx.remote.public_key(),
-            &request_message(ID.to_owned(), request),
+            &request_message(ID.to_owned(), request, DEFAULT_BUNKER_PERMS),
             Timestamp::from_secs(AT),
         )
         .unwrap()
+    }
+
+    fn raw_request(method: NostrConnectMethod, params: Vec<String>) -> NostrConnectMessage {
+        NostrConnectMessage::Request {
+            id: ID.to_owned(),
+            method,
+            params,
+        }
+    }
+
+    fn sized_to(method: NostrConnectMethod, total: usize) -> NostrConnectMessage {
+        let base = raw_request(method, vec![String::new()]).as_json().len();
+        raw_request(method, vec!["a".repeat(total.saturating_sub(base))])
+    }
+
+    #[test]
+    fn request_event_refuses_over_the_plaintext_cap() {
+        let fx = Fx::new(NostrConnectMethod::GetPublicKey);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |total| sized_to(NostrConnectMethod::GetPublicKey, total);
+        let sent = request_event(&fx.client, remote, &message(MAX_PLAINTEXT_BYTES), at).unwrap();
+        assert_eq!(sent.content.len(), MAX_PAYLOAD_CHARS);
+        let refused = request_event(&fx.client, remote, &message(MAX_PLAINTEXT_BYTES + 1), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
+    }
+
+    #[test]
+    fn request_event_refuses_a_nip44_encrypt_whose_answer_would_not_fit() {
+        let fx = Fx::new(NostrConnectMethod::Nip44Encrypt);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |len: usize| {
+            let request = NostrConnectRequest::Nip44Encrypt {
+                public_key: remote,
+                text: "a".repeat(len),
+            };
+            request_message(ID.to_owned(), &request, DEFAULT_BUNKER_PERMS)
+        };
+        assert!(request_event(&fx.client, remote, &message(40_960), at).is_ok());
+        let refused = request_event(&fx.client, remote, &message(40_961), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
+    }
+
+    #[test]
+    fn request_event_refuses_a_sign_event_whose_answer_would_not_fit() {
+        let fx = Fx::new(NostrConnectMethod::SignEvent);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |total| sized_to(NostrConnectMethod::SignEvent, total);
+        assert!(request_event(&fx.client, remote, &message(64_511), at).is_ok());
+        let refused = request_event(&fx.client, remote, &message(64_512), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
+    }
+
+    #[test]
+    fn extended_prefix_answer_of_70_kb_settles() {
+        let mut fx = Fx::new(NostrConnectMethod::Nip44Encrypt);
+        let event = fx.response(&"a".repeat(70_000));
+        let got = frame(&event);
+        assert!(got.len() > 88_496, "{}", got.len());
+        assert!(only_outcome(fx.feed(&got)).is_ok());
+        assert!(!fx.pending());
+    }
+
+    #[test]
+    fn escape_heavy_decrypt_answer_settles() {
+        let mut fx = Fx::new(NostrConnectMethod::Nip44Decrypt);
+        let event = fx.response(&"\\u0001".repeat(40_960));
+        let got = frame(&event);
+        assert!(got.len() > 262_144, "{}", got.len());
+        assert!(only_outcome(fx.feed(&got)).is_ok());
+        assert!(!fx.pending());
+    }
+
+    #[test]
+    fn connect_perms_are_the_configured_list() {
+        let fx = Fx::new(NostrConnectMethod::Connect);
+        let remote = fx.remote.public_key();
+        let pair = Handshake::Pair { secret: None };
+        let message =
+            |perms: &str| request_message(ID.to_owned(), &connect_request(&pair, remote), perms);
+        let event = |perms: &str| {
+            request_event(
+                &fx.client,
+                remote,
+                &message(perms),
+                Timestamp::from_secs(AT),
+            )
+            .unwrap()
+        };
+        let perms = decrypted_params(&fx, &event("sign_event:1,get_public_key")).pop();
+        assert_eq!(perms.as_deref(), Some("sign_event:1,get_public_key"));
+        assert_eq!(
+            DEFAULT_BUNKER_PERMS,
+            "sign_event,get_public_key,nip44_encrypt,nip44_decrypt"
+        );
     }
 
     #[test]
@@ -1327,15 +1522,27 @@ mod tests {
         let event = wire(&fx, &connect_request(&pair, remote));
         assert_eq!(
             decrypted_params(&fx, &event),
-            [remote.to_hex(), "s3".to_owned(), CONNECT_PERMS.to_owned()]
+            [
+                remote.to_hex(),
+                "s3".to_owned(),
+                DEFAULT_BUNKER_PERMS.to_owned()
+            ]
         );
         let bare = Handshake::Pair { secret: None };
         let event = wire(&fx, &connect_request(&bare, remote));
         assert_eq!(
             decrypted_params(&fx, &event),
-            [remote.to_hex(), String::new(), CONNECT_PERMS.to_owned()]
+            [
+                remote.to_hex(),
+                String::new(),
+                DEFAULT_BUNKER_PERMS.to_owned()
+            ]
         );
-        let message = request_message(ID.to_owned(), &connect_request(&pair, remote));
+        let message = request_message(
+            ID.to_owned(),
+            &connect_request(&pair, remote),
+            DEFAULT_BUNKER_PERMS,
+        );
         assert_eq!(
             message.to_request().unwrap(),
             NostrConnectRequest::Connect {
@@ -1553,6 +1760,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_drops_every_default_ignorable_character() {
+        for c in [
+            '\u{034F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{180B}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{0600}',
+            '\u{110BD}',
+        ] {
+            let out = sanitize_remote_text(&format!("a{c}b"));
+            assert_eq!(out, "ab", "U+{:04X} kept", c as u32);
+        }
+    }
+
+    #[test]
     fn signer_error_is_sanitised_and_capped() {
         let mut fx = Fx::new(NostrConnectMethod::SignEvent);
         let long = "x".repeat(500);
@@ -1720,6 +1952,7 @@ mod tests {
         prompts.upsert("a".into(), link("a"));
         prompts.remove_current();
         assert_eq!(prompts.current(), Some("https://s.example/b"));
+        assert_eq!(prompts.current_id(), Some("b"));
     }
 
     #[test]
@@ -1773,29 +2006,67 @@ mod tests {
             signer_answered: true,
         };
         let mut fx = Fx::new(NostrConnectMethod::Connect);
-        assert_eq!(fx.inflight.on_deadline(ID, true), no_answer);
-        assert_eq!(fx.inflight.on_deadline(ID, false), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, true, &shown()), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, false, &shown()), no_answer);
         seen(&mut fx);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
-        assert_eq!(fx.inflight.on_deadline(ID, true), DeadlineAction::Extend);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
+        assert_eq!(
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
         seen(&mut fx);
-        assert_eq!(fx.inflight.on_deadline(ID, true), answered);
-        assert_eq!(fx.inflight.on_deadline("missing", true), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, true, &shown()), answered);
+        assert_eq!(
+            fx.inflight.on_deadline("missing", true, &shown()),
+            no_answer
+        );
+    }
+
+    fn shown() -> PromptList {
+        let mut prompts = PromptList::default();
+        prompts.upsert(
+            ID.to_owned(),
+            parse_auth_url("https://s.example/a").unwrap(),
+        );
+        prompts
+    }
+
+    #[test]
+    fn dismissed_prompt_is_treated_as_an_unmounted_presenter() {
+        let mut fx = Fx::new(NostrConnectMethod::SignEvent);
+        seen(&mut fx);
+        let mut prompts = shown();
+        prompts.remove_current();
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &prompts),
+            DeadlineAction::AuthRequired
+        );
+        let mut fx = Fx::new(NostrConnectMethod::SignEvent);
+        seen(&mut fx);
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
     }
 
     #[test]
     fn timeout_after_auth_url_does_not_advance() {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
         seen(&mut fx);
-        assert_eq!(fx.inflight.on_deadline(ID, true), DeadlineAction::Extend);
-        let DeadlineAction::Timeout { signer_answered } = fx.inflight.on_deadline(ID, true) else {
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
+        let DeadlineAction::Timeout { signer_answered } =
+            fx.inflight.on_deadline(ID, true, &shown())
+        else {
             unreachable!("expected a timeout");
         };
         let failure = fx.inflight.timeout_failure(signer_answered);
@@ -1893,7 +2164,7 @@ mod tests {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
         seen(&mut fx);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
         let failure = RpcFailure::AuthRequired;
@@ -1957,6 +2228,33 @@ mod tests {
     }
 
     #[test]
+    fn relay_refusal_shows_a_fixed_line_and_keeps_the_reason_apart() {
+        let reason = "blocked: visit evil.example to unlock";
+        for error in [
+            RpcFailure::Relay {
+                reason: reason.into(),
+                signer_answered: false,
+            }
+            .into_signing_error(),
+            RpcFailure::Relay {
+                reason: reason.into(),
+                signer_answered: false,
+            }
+            .into_connect_error(),
+        ] {
+            let shown = error.to_string();
+            assert!(
+                !shown.contains("evil") && !shown.contains("blocked"),
+                "{shown}"
+            );
+            assert!(
+                matches!(&error, NostrAuthError::BunkerRelayRefused { reason: r } if r == reason),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nip42_named_only_for_auth_required_refusals() {
         let timeout = RpcFailure::Timeout {
             signer_answered: false,
@@ -1994,6 +2292,10 @@ mod tests {
         }
     }
 
+    fn parse_clearnet(uri: &str) -> Result<BunkerTarget, NostrAuthError> {
+        parse_bunker_uri(uri, Overlay::None)
+    }
+
     fn uri(fx_remote: &PublicKey, query: &str) -> String {
         format!("bunker://{}?{query}", fx_remote.to_hex())
     }
@@ -2001,7 +2303,7 @@ mod tests {
     #[test]
     fn two_relays_retained_in_order_without_duplicates() {
         let remote = Keys::generate().public_key();
-        let target = parse_bunker_uri(&uri(
+        let target = parse_clearnet(&uri(
             &remote,
             "relay=wss%3A%2F%2Fa.example&relay=wss%3A%2F%2Fb.example&relay=wss%3A%2F%2Fa.example",
         ))
@@ -2014,10 +2316,40 @@ mod tests {
     #[test]
     fn bunker_uri_refuses_plaintext_relay() {
         let remote = Keys::generate().public_key().to_hex();
-        let uri = format!("bunker://{remote}?relay=ws%3A%2F%2Frelay.example.com");
-        assert!(parse_bunker_uri(&uri).is_err(), "ws:// relay accepted");
-        let local = format!("bunker://{remote}?relay=ws%3A%2F%2Flocalhost%3A7777");
-        assert!(parse_bunker_uri(&local).is_ok(), "loopback relay refused");
+        let with = |relay: &str, origin| {
+            let uri = format!(
+                "bunker://{remote}?relay={}",
+                relay.replace("://", "%3A%2F%2F")
+            );
+            parse_bunker_uri(&uri, origin).is_ok()
+        };
+        let (none, onion, i2p) = (Overlay::None, Overlay::Onion, Overlay::I2p);
+        assert!(
+            !with("ws://relay.example.com", none),
+            "ws:// relay accepted"
+        );
+        assert!(with("ws://localhost:7777", none), "loopback relay refused");
+        assert!(!with("ws://relay.example.com", onion));
+        assert!(!with("ws://192.168.1.5", onion));
+        assert!(
+            !with("ws://x.onion", none),
+            "onion relay on a clearnet origin"
+        );
+        assert!(!with("ws://x.i2p", none));
+        assert!(
+            with("ws://x.onion", onion),
+            "onion relay on an onion origin refused"
+        );
+        assert!(with("ws://x.onion.", onion), "trailing dot");
+        assert!(!with("ws://x.onion..", onion), "one trailing dot only");
+        assert!(
+            with("ws://x.b32.i2p", i2p),
+            "i2p relay on an i2p origin refused"
+        );
+        assert!(!with("ws://x.onion", i2p), "cross-overlay");
+        assert!(!with("ws://x.i2p", onion), "cross-overlay");
+        assert!(!with("ws://evilonion", onion), "suffix needs a dot");
+        assert!(with("ws://localhost:7777", onion));
     }
 
     fn relay_query(count: usize) -> String {
@@ -2030,26 +2362,26 @@ mod tests {
     #[test]
     fn relay_cap() {
         let remote = Keys::generate().public_key();
-        assert!(parse_bunker_uri(&uri(&remote, &relay_query(5))).is_ok());
+        assert!(parse_clearnet(&uri(&remote, &relay_query(5))).is_ok());
         let refused = uri(&remote, &format!("{}&secret=hush", relay_query(6)));
-        let text = parse_bunker_uri(&refused).err().unwrap().to_string();
+        let text = parse_clearnet(&refused).err().unwrap().to_string();
         assert!(text.contains("too many relays, the limit is 5"));
         assert!(!text.contains("hush") && !text.contains("r0.example"));
         let dup = format!("{}&relay=wss%3A%2F%2Fr0.example", relay_query(5));
-        assert!(parse_bunker_uri(&uri(&remote, &dup)).is_ok());
+        assert!(parse_clearnet(&uri(&remote, &dup)).is_ok());
     }
 
     #[test]
     fn persisted_uri_round_trips_without_secret() {
         let remote = Keys::generate().public_key();
-        let target = parse_bunker_uri(&uri(
+        let target = parse_clearnet(&uri(
             &remote,
             "relay=wss%3A%2F%2Fa.example&relay=ws%3A%2F%2Flocalhost%2Fpath&secret=hush",
         ))
         .unwrap();
         let stored = persisted_uri(&target.remote, &target.relays).unwrap();
         assert!(!stored.contains("hush") && !stored.contains("secret"));
-        let again = parse_bunker_uri(&stored).unwrap();
+        let again = parse_clearnet(&stored).unwrap();
         assert_eq!(again.relays, target.relays);
         assert!(again.secret.is_none());
     }
@@ -2058,7 +2390,7 @@ mod tests {
     fn stored_uri_secret_is_ignored() {
         let remote = Keys::generate().public_key();
         let target =
-            parse_bunker_uri(&uri(&remote, "relay=wss%3A%2F%2Fa.example&secret=hush")).unwrap();
+            parse_clearnet(&uri(&remote, "relay=wss%3A%2F%2Fa.example&secret=hush")).unwrap();
         assert!(!needs_connect(&Handshake::Restore, false));
         let request = connect_request(&Handshake::Restore, remote);
         assert_eq!(
@@ -2104,7 +2436,7 @@ mod tests {
             "bunker://?secret=hush".to_owned(),
             "other://x?secret=hush".to_owned(),
         ] {
-            let text = parse_bunker_uri(&bad).err().unwrap().to_string();
+            let text = parse_clearnet(&bad).err().unwrap().to_string();
             assert!(!text.contains("hush"), "{text}");
         }
     }
@@ -2112,7 +2444,7 @@ mod tests {
     #[test]
     fn bunker_uri_rejects_off_curve_remote() {
         let bad = crate::signers::signer_traits::tests::off_curve();
-        let got = parse_bunker_uri(&uri(&bad, "relay=wss%3A%2F%2Fa.example&secret=hush"));
+        let got = parse_clearnet(&uri(&bad, "relay=wss%3A%2F%2Fa.example&secret=hush"));
         let text = got.err().unwrap().to_string();
         assert_eq!(text, "Invalid bunker URI: invalid URI");
     }
@@ -2124,13 +2456,13 @@ mod tests {
             "bunker://{}?relay=wss%3A%2F%2Fa.example",
             remote.to_hex().to_uppercase()
         );
-        assert_eq!(parse_bunker_uri(&upper).unwrap().remote, remote);
+        assert_eq!(parse_clearnet(&upper).unwrap().remote, remote);
     }
 
     #[test]
     fn uri_error_texts_unchanged() {
         let remote = Keys::generate().public_key();
-        let text = |input: &str| parse_bunker_uri(input).err().unwrap().to_string();
+        let text = |input: &str| parse_clearnet(input).err().unwrap().to_string();
         assert!(text("nostrconnect://x").contains("nostrconnect:// (client-initiated pairing)"));
         assert_eq!(
             text("hello"),
@@ -2239,7 +2571,7 @@ mod tests {
                 signer_answered: false
             }
             .into_encryption_error(),
-            NostrAuthError::BunkerConnectionFailed(_)
+            NostrAuthError::BunkerRelayRefused { .. }
         ));
     }
 
@@ -2742,7 +3074,7 @@ mod tests {
         let frame = format!(
             r#"["OK","{}",false,"{}"]"#,
             id.to_hex(),
-            "x".repeat(300_000)
+            "x".repeat(MAX_FRAME_CHARS)
         );
         assert!(
             inflight.on_frame(&frame, &peer).is_empty(),

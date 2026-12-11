@@ -73,7 +73,9 @@ impl AuthResult {
     /// in the extension. A missing `window.nostr` or `signEvent` returns
     /// [`NostrAuthError::ExtensionNotFound`]. Other refused requests and returns are
     /// [`NostrAuthError::SigningFailed`], and malformed input is
-    /// [`NostrAuthError::Serialization`]. Match the variant, not the text.
+    /// [`NostrAuthError::Serialization`]. A bunker relay that refuses the request is
+    /// [`NostrAuthError::BunkerRelayRefused`], and a bunker request too large to send is
+    /// [`NostrAuthError::SigningFailed`]. Match the variant, not the text.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
         match self {
             Self::Extension(h) => h.sign_event(event_json).await,
@@ -104,7 +106,8 @@ impl AuthResult {
     /// - [`NostrAuthError::ExtensionNotFound`], [`NostrAuthError::ExtensionRejected`] and
     ///   [`NostrAuthError::SignerKeyMismatch`]: see [`Nip07Handle::nip44_encrypt`].
     /// - [`NostrAuthError::BunkerSessionClosed`], [`NostrAuthError::BunkerTimeout`],
-    ///   [`NostrAuthError::BunkerAuthRequired`] and [`NostrAuthError::BunkerConnectionFailed`]: see
+    ///   [`NostrAuthError::BunkerAuthRequired`], [`NostrAuthError::BunkerRelayRefused`] and
+    ///   [`NostrAuthError::BunkerConnectionFailed`]: see
     ///   [`BunkerSession::nip44_encrypt`].
     pub async fn nip44_encrypt(
         &self,
@@ -366,15 +369,15 @@ pub enum LoginMethod {
 }
 
 impl LoginMethod {
-    /// Returns the default login methods in display order. `RawNsec` is never included: list it in
-    /// `allowed_methods` yourself.
+    /// Returns the default login methods in the order the modal shows them (on Apple platforms
+    /// Passkey comes first). `RawNsec` is never included: list it in `allowed_methods` yourself.
     pub fn all() -> Vec<Self> {
         vec![
             Self::Extension,
             Self::Bunker,
             Self::Passkey,
-            Self::ReadOnly,
             Self::Ncryptsec,
+            Self::ReadOnly,
         ]
     }
 
@@ -418,9 +421,9 @@ pub struct NostrAuthConfig {
     pub close_on_backdrop_click: bool,
     /// Close modal on Escape key (default: `true`)
     pub close_on_escape: bool,
-    /// Which login methods to show, in order (default: [`LoginMethod::all()`], which never
-    /// includes `RawNsec`). A stored session whose method is not listed is kept but not restored:
-    /// `restore_error` is [`NostrAuthError::RestoreMethodNotAllowed`].
+    /// Which login methods to show; the modal fixes their order (default:
+    /// [`LoginMethod::all()`], which never includes `RawNsec`). A stored session whose method is not
+    /// listed is kept but not restored: `restore_error` is [`NostrAuthError::RestoreMethodNotAllowed`].
     pub allowed_methods: Vec<LoginMethod>,
     /// NIP-46 timeout in seconds (default: `30`), applied per relay and per step: each socket open
     /// and each request gets the full value. A request whose signer sends an approval link waits
@@ -449,6 +452,14 @@ pub struct NostrAuthConfig {
     /// configured worker that fails to start falls back to the same path and logs one
     /// `console.warn`. The README explains how to build and serve the worker script.
     pub ncryptsec_worker_url: Option<String>,
+    /// NIP-46 permissions requested from the signer when pairing, as the comma-separated `perms`
+    /// parameter of `connect` (default: `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"`).
+    ///
+    /// A signer that ignores the list is unaffected. Narrow it to `"sign_event,get_public_key"` when
+    /// the app never calls [`BunkerSession::nip44_encrypt`] or [`BunkerSession::nip44_decrypt`], so a
+    /// stolen pairing key cannot decrypt. NIP-44 callers must keep those two. Only a fresh pairing
+    /// sends it; restoring a saved session does not.
+    pub bunker_perms: String,
 }
 
 impl Default for NostrAuthConfig {
@@ -463,9 +474,13 @@ impl Default for NostrAuthConfig {
             rp_id: None,
             rp_name: "Nostr App".to_owned(),
             ncryptsec_worker_url: None,
+            bunker_perms: DEFAULT_BUNKER_PERMS.to_owned(),
         }
     }
 }
+
+/// The `perms` sent when pairing a bunker, unless [`NostrAuthConfig::bunker_perms`] says otherwise.
+pub const DEFAULT_BUNKER_PERMS: &str = "sign_event,get_public_key,nip44_encrypt,nip44_decrypt";
 
 /// Errors returned by authentication operations.
 #[derive(Debug, Error, Clone)]
@@ -490,12 +505,23 @@ pub enum NostrAuthError {
     /// key, where the same session restores once fixed. It does not prove the session is dead.
     #[error("Invalid public key format: {0}")]
     InvalidPublicKey(String),
+    /// A 64-character hex key was pasted where only `npub` or `nprofile` is accepted.
+    #[error("Paste an npub or nprofile, not a hex key.")]
+    HexPublicKey,
     /// The supplied bunker URI was malformed.
     #[error("Invalid bunker URI: {0}")]
     InvalidBunkerUri(String),
     /// The WebSocket connection to the bunker failed.
     #[error("Bunker connection failed: {0}")]
     BunkerConnectionFailed(String),
+    /// The bunker's relay refused a request. The text is fixed, because relay frames are
+    /// unauthenticated and a hostile relay chooses `reason`; the modal shows only the fixed text.
+    #[error("The bunker's relay refused the request")]
+    BunkerRelayRefused {
+        /// The relay's text with control and invisible characters removed, at most 200 characters.
+        /// Untrusted: never show it as the app's own message.
+        reason: String,
+    },
     /// The bunker did not respond within the configured timeout.
     #[error("Bunker connection timed out")]
     BunkerTimeout,
@@ -560,6 +586,14 @@ pub enum NostrAuthError {
 mod tests {
     use super::*;
     use nostr::key::Keys;
+
+    #[test]
+    fn default_bunker_perms_are_unchanged() {
+        assert_eq!(
+            NostrAuthConfig::default().bunker_perms,
+            "sign_event,get_public_key,nip44_encrypt,nip44_decrypt"
+        );
+    }
 
     #[test]
     fn method_names_are_stable() {

@@ -92,12 +92,12 @@ mod imp {
     use wasm_bindgen_futures::JsFuture;
 
     use super::Nip07Handle;
-    use crate::signers::browser::{RpcTimer, make_rpc_promise};
+    use crate::signers::browser::{RpcTimer, js_err_msg, make_rpc_promise};
     use crate::signers::event_contract::{checked_event, prepare};
-    use crate::signers::{is_nip44_payload, public_key_from_hex, sanitize_remote_text};
+    use crate::signers::{is_nip44_payload, public_key_from_hex};
     use crate::types::NostrAuthError;
 
-    const STATIC_REJECTION: &str = "extension rejected the request";
+    const PROBE_MS: u32 = 100;
 
     /// Tells a signer at fault from stored data that can never restore, within one variant.
     const INVALID_KEY: &str = "the extension returned an invalid public key";
@@ -131,19 +131,6 @@ mod imp {
         current.is_function()
     }
 
-    /// `js_err_msg` would fall back to the Debug form, printing an object an extension rejected
-    /// with, possibly a full event.
-    fn rejection_text(value: &JsValue) -> String {
-        value
-            .as_string()
-            .or_else(|| {
-                Reflect::get(value, &"message".into())
-                    .ok()
-                    .and_then(|m| m.as_string())
-            })
-            .map_or_else(|| STATIC_REJECTION.to_owned(), |t| sanitize_remote_text(&t))
-    }
-
     /// A signer can return a non-Promise or a Promise with its own `then`, and neither
     /// `Promise::resolve` nor `JsFuture::from` guards the calls they make on it. A resolve function
     /// reads `then` under its own catch and runs it in a later job, so `JsFuture` only ever sees a
@@ -156,7 +143,7 @@ mod imp {
         let value = match called {
             Ok(v) => v,
             Err(thrown) if method_is_callable(path) => {
-                return Err(refused(rejection_text(&thrown)));
+                return Err(refused(js_err_msg(&thrown)));
             }
             Err(_) => return Err(NostrAuthError::ExtensionNotFound),
         };
@@ -164,7 +151,7 @@ mod imp {
         let _ = resolve.call1(&JsValue::UNDEFINED, &value);
         JsFuture::from(promise)
             .await
-            .map_err(|e| refused(rejection_text(&e)))
+            .map_err(|e| refused(js_err_msg(&e)))
     }
 
     pub(super) async fn get_public_key() -> Result<Nip07Handle, NostrAuthError> {
@@ -183,18 +170,27 @@ mod imp {
         Ok(Nip07Handle { public_key })
     }
 
+    /// A content script can inject `window.nostr` after the page has mounted, so the absence is
+    /// polled for within the same deadline before it is reported.
+    ///
     /// Dropping the losing `getPublicKey` future leaves its `JsFuture` callbacks alive until the
-    /// extension answers. That is accepted: one pair per load for an extension that never answers,
-    /// as a cancelled restore leaks today.
+    /// extension answers: one pair per load, for an extension that never answers.
     pub(super) async fn get_public_key_within(
         timeout_ms: u32,
     ) -> Result<Nip07Handle, NostrAuthError> {
         use core::pin::pin;
         use futures::future::{Either, select};
-        // A named local: dropping the timer resolves `fired`.
         let timer = RpcTimer::start_ms(timeout_ms);
+        let mut deadline = JsFuture::from(timer.fired().clone());
+        while !method_is_callable(&["window", "nostr", "getPublicKey"]) {
+            let probe = RpcTimer::start_ms(PROBE_MS);
+            let probed = JsFuture::from(probe.fired().clone());
+            if let Either::Right(_) = select(probed, &mut deadline).await {
+                return Err(NostrAuthError::ExtensionNotFound);
+            }
+        }
         let answer = pin!(get_public_key());
-        match select(answer, JsFuture::from(timer.fired().clone())).await {
+        match select(answer, deadline).await {
             Either::Left((result, _)) => result,
             Either::Right(_) => Err(NostrAuthError::ExtensionTimeout),
         }
@@ -208,7 +204,7 @@ mod imp {
     ) -> Result<String, NostrAuthError> {
         let request = prepare(event_json, handle.public_key)?;
         let event = js_sys::JSON::parse(&request.as_json())
-            .map_err(|e| NostrAuthError::Serialization(rejection_text(&e)))?;
+            .map_err(|e| NostrAuthError::Serialization(js_err_msg(&e)))?;
         let signed = settle(
             nostr_sign_event(&event),
             &["window", "nostr", "signEvent"],
@@ -222,7 +218,6 @@ mod imp {
         checked_event(&request, handle.public_key, &returned)
     }
 
-    /// A NIP-44 result has nothing to verify, so the extension's current account is checked first.
     async fn ensure_account(handle: &Nip07Handle) -> Result<(), NostrAuthError> {
         if get_public_key().await?.public_key == handle.public_key {
             Ok(())
@@ -369,7 +364,7 @@ mod wasm_tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     const INVALID: &str = "signer returned an invalid event";
-    const STATIC_TEXT: &str = "extension rejected the request";
+    use crate::signers::browser::UNKNOWN_JS_ERROR as STATIC_TEXT;
     const PAYLOAD: &str = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn shim(src: &str) {
