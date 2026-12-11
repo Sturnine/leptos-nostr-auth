@@ -113,8 +113,13 @@ enum EscapeAction {
     Nothing,
 }
 
-const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> EscapeAction {
-    match (composing, open, prompt_showing) {
+const fn escape_action(
+    composing: bool,
+    key_code: u32,
+    open: bool,
+    prompt_showing: bool,
+) -> EscapeAction {
+    match (composing || key_code == 229, open, prompt_showing) {
         (false, true, _) => EscapeAction::Close,
         (false, false, true) => EscapeAction::DismissPrompt,
         (true, _, _) | (false, false, false) => EscapeAction::Nothing,
@@ -123,23 +128,23 @@ const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> Esc
 
 /// Every mounted modal hears one Escape, and the first fixes the prompt it dismisses so the rest
 /// cannot take the next one.
-fn escape_prompt(
-    last: &mut Option<(f64, Option<String>)>,
-    stamp: f64,
+fn escape_prompt<E: PartialEq>(
+    last: &mut Option<(E, Option<String>)>,
+    event: E,
     current: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if let Some((seen, id)) = last
-        && seen.to_bits() == stamp.to_bits()
+        && *seen == event
     {
         return id.clone();
     }
     let id = current();
-    *last = Some((stamp, id.clone()));
+    *last = Some((event, id.clone()));
     id
 }
 
 thread_local! {
-    static ESCAPE_PROMPT: core::cell::RefCell<Option<(f64, Option<String>)>> =
+    static ESCAPE_PROMPT: core::cell::RefCell<Option<(web_sys::KeyboardEvent, Option<String>)>> =
         const { core::cell::RefCell::new(None) };
 }
 
@@ -148,9 +153,10 @@ const fn backdrop_closes(pressed_on_backdrop: bool, clicked_on_backdrop: bool) -
     pressed_on_backdrop && clicked_on_backdrop
 }
 
-/// Enter that confirms an IME candidate must not submit.
-fn enter_submits(key: &str, composing: bool) -> bool {
-    !composing && key == "Enter"
+/// Enter that confirms an IME candidate must not submit. Safari reports that Enter with
+/// `isComposing` false and `keyCode` 229.
+fn enter_submits(key: &str, composing: bool, key_code: u32) -> bool {
+    !(composing || key_code == 229) && key == "Enter"
 }
 
 fn has_more_options(methods: &[LoginMethod]) -> bool {
@@ -371,13 +377,14 @@ pub fn NostrAuthModal(
             if e.key() == "Escape" && config.get_value().close_on_escape {
                 match escape_action(
                     e.is_composing(),
+                    e.key_code(),
                     open.get_untracked(),
                     untrack(current_auth_url).is_some(),
                 ) {
                     EscapeAction::Close => close(),
                     EscapeAction::DismissPrompt => {
                         let id = ESCAPE_PROMPT.with_borrow_mut(|last| {
-                            escape_prompt(last, e.time_stamp(), current_auth_prompt_id)
+                            escape_prompt(last, e.clone(), current_auth_prompt_id)
                         });
                         if let Some(id) = id {
                             dismiss_auth_prompt_id(&id);
@@ -544,6 +551,12 @@ fn approval_href(armed: bool, url: &str) -> Option<String> {
     armed.then(|| url.to_owned())
 }
 
+fn arm_if_current(generation: StoredValue<u32>, mine: u32, set_armed: WriteSignal<bool>) {
+    if generation.try_get_value() == Some(mine) {
+        set_armed.try_set(true);
+    }
+}
+
 /// The signer's approval link. A click link, never a popup, with the full URL as its text, because
 /// a hostile signer can send a phishing link.
 #[component]
@@ -558,11 +571,7 @@ fn AuthUrlPrompt() -> impl IntoView {
             generation.update_value(|g| *g = g.wrapping_add(1));
             let mine = generation.get_value();
             set_timeout(
-                move || {
-                    if generation.get_value() == mine {
-                        set_armed.set(true);
-                    }
-                },
+                move || arm_if_current(generation, mine, set_armed),
                 core::time::Duration::from_secs_f64(AUTH_LINK_ARM_MS / 1000.0),
             );
         }
@@ -951,7 +960,7 @@ fn StepBunker(
                 prop:value=move || uri.get()
                 on:keydown={
                     move |e: web_sys::KeyboardEvent| {
-                        if enter_submits(&e.key(), e.is_composing()) { connect(); }
+                        if enter_submits(&e.key(), e.is_composing(), e.key_code()) { connect(); }
                     }
                 }
             />
@@ -1093,7 +1102,7 @@ fn StepReadOnly(
                 on:input=move |e| replace_secret(set_input, event_target_value(&e))
                 prop:value=move || input.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if enter_submits(&e.key(), e.is_composing()) { submit(); }
+                    if enter_submits(&e.key(), e.is_composing(), e.key_code()) { submit(); }
                 }
             />
 
@@ -1149,7 +1158,7 @@ fn PasswordInput(
             on:input=move |e| replace_secret(set_password, event_target_value(&e))
             prop:value=move || password.get()
             on:keydown=move |e: web_sys::KeyboardEvent| {
-                if enter_submits(&e.key(), e.is_composing()) { on_submit(); }
+                if enter_submits(&e.key(), e.is_composing(), e.key_code()) { on_submit(); }
             }
         />
     }
@@ -1440,7 +1449,7 @@ fn StepRawNsec(
                 on:input=move |e| replace_secret(set_nsec, event_target_value(&e))
                 prop:value=move || nsec.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if enter_submits(&e.key(), e.is_composing()) { import(); }
+                    if enter_submits(&e.key(), e.is_composing(), e.key_code()) { import(); }
                 }
             />
             <button
@@ -1557,13 +1566,13 @@ mod tests {
 
     #[test]
     fn escape_action_table() {
-        assert_eq!(escape_action(false, true, false), EscapeAction::Close);
-        assert_eq!(escape_action(false, true, true), EscapeAction::Close);
+        assert_eq!(escape_action(false, 0, true, false), EscapeAction::Close);
+        assert_eq!(escape_action(false, 0, true, true), EscapeAction::Close);
         assert_eq!(
-            escape_action(false, false, true),
+            escape_action(false, 0, false, true),
             EscapeAction::DismissPrompt
         );
-        assert_eq!(escape_action(false, false, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(false, 0, false, false), EscapeAction::Nothing);
     }
 
     #[test]
@@ -1575,22 +1584,40 @@ mod tests {
 
     #[test]
     fn ime_composition_keys_do_nothing() {
-        assert_eq!(escape_action(true, true, false), EscapeAction::Nothing);
-        assert_eq!(escape_action(true, false, true), EscapeAction::Nothing);
-        assert!(enter_submits("Enter", false));
-        assert!(!enter_submits("Enter", true));
-        assert!(!enter_submits("a", false));
+        assert_eq!(escape_action(true, 0, true, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(true, 0, false, true), EscapeAction::Nothing);
+        assert!(enter_submits("Enter", false, 0));
+        assert!(!enter_submits("Enter", true, 0));
+        assert!(!enter_submits("a", false, 0));
+        assert_eq!(
+            escape_action(false, 229, true, false),
+            EscapeAction::Nothing
+        );
+        assert!(!enter_submits("Enter", false, 229));
     }
 
     #[test]
     fn one_escape_dismisses_one_prompt() {
         let mut last = None;
-        let first = escape_prompt(&mut last, 5.0, || Some("a".to_owned()));
-        let second = escape_prompt(&mut last, 5.0, || Some("b".to_owned()));
+        let first = escape_prompt(&mut last, 5_u32, || Some("a".to_owned()));
+        let second = escape_prompt(&mut last, 5_u32, || Some("b".to_owned()));
         assert_eq!(first.as_deref(), Some("a"));
         assert_eq!(second.as_deref(), Some("a"));
-        let next = escape_prompt(&mut last, 6.0, || Some("b".to_owned()));
+        let next = escape_prompt(&mut last, 6_u32, || Some("b".to_owned()));
         assert_eq!(next.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn arming_after_the_prompt_unmounts_does_not_panic() {
+        let owner = Owner::new();
+        let (generation, set_armed, armed) = owner.with(|| {
+            let (armed, set_armed) = signal(false);
+            (StoredValue::new(1_u32), set_armed, armed)
+        });
+        owner.with(|| arm_if_current(generation, 1, set_armed));
+        assert!(armed.get_untracked());
+        drop(owner);
+        arm_if_current(generation, 1, set_armed);
     }
 
     #[test]
@@ -1926,14 +1953,11 @@ mod tests {
         assert!(html.contains("data-nostr-warning"), "{html}");
         assert!(
             html.contains(
-                "Never paste a secret key here. Only a public key belongs in this field. "
+                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
             ),
             "{html}"
         );
-        assert!(
-            html.contains("Anything rejected is cleared from this field."),
-            "{html}"
-        );
+        assert!(!html.contains("About half"), "{html}");
     }
 
     #[cfg(feature = "ssr")]
