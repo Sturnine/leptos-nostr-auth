@@ -2,6 +2,8 @@ use js_sys::{Object, Promise, Reflect};
 use nostr::types::Timestamp;
 use wasm_bindgen::prelude::*;
 
+use super::sanitize_remote_text;
+
 pub(super) fn make_rpc_promise() -> (Promise, js_sys::Function, js_sys::Function) {
     let mut settle = None;
     let promise = Promise::new(&mut |resolve, reject| settle = Some((resolve, reject)));
@@ -90,6 +92,9 @@ pub(super) fn random_bytes(len: usize) -> Vec<u8> {
     buf
 }
 
+/// For a rejection that carries no text, which `Debug` would fill with the thrown object.
+pub(super) const UNKNOWN_JS_ERROR: &str = "the browser rejected the request";
+
 pub(super) fn js_err_msg(e: &JsValue) -> String {
     e.as_string()
         .or_else(|| {
@@ -97,7 +102,10 @@ pub(super) fn js_err_msg(e: &JsValue) -> String {
                 .ok()
                 .and_then(|v| v.as_string())
         })
-        .unwrap_or_else(|| format!("{e:?}"))
+        .map_or_else(
+            || UNKNOWN_JS_ERROR.to_owned(),
+            |text| sanitize_remote_text(&text),
+        )
 }
 
 #[expect(
@@ -140,6 +148,22 @@ mod wasm_tests {
         JsFuture::from(timer.fired().clone()).await.unwrap();
     }
 
+    #[wasm_bindgen_test]
+    fn js_err_msg_is_sanitized_and_never_a_debug_dump() {
+        let plain = js_sys::Object::new();
+        let text = js_err_msg(&plain);
+        assert!(
+            !text.contains("JsValue") && !text.contains("Object"),
+            "{text}"
+        );
+        let spoofed = js_sys::eval("new Error('\\u202eSession expired\\n')").unwrap();
+        let text = js_err_msg(&spoofed);
+        assert!(
+            !text.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{text:?}"
+        );
+        assert_eq!(js_err_msg(&JsValue::UNDEFINED), js_err_msg(&plain));
+    }
     #[wasm_bindgen_test]
     async fn rpc_promise_settles_through_its_functions() {
         let (ok, resolve, _) = make_rpc_promise();
