@@ -1080,7 +1080,7 @@ fn StepReadOnly(
             <div
                 data-nostr-warning=""
             >
-                "Never paste a secret key here. Only a public key belongs in this field. About half of all 64-character hex secret keys are also valid public keys, so a mistake cannot always be detected. Anything rejected is cleared from this field."
+                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
             </div>
 
             <input
@@ -1926,14 +1926,11 @@ mod tests {
         assert!(html.contains("data-nostr-warning"), "{html}");
         assert!(
             html.contains(
-                "Never paste a secret key here. Only a public key belongs in this field. About half of all 64-character hex secret keys are also valid public keys, so a mistake cannot always be detected. "
+                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
             ),
             "{html}"
         );
-        assert!(
-            html.contains("Anything rejected is cleared from this field."),
-            "{html}"
-        );
+        assert!(!html.contains("About half"), "{html}");
     }
 
     #[cfg(feature = "ssr")]
