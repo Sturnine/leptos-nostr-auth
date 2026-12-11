@@ -462,7 +462,7 @@ impl RpcFailure {
                 )
             }
             Self::Relay { reason, .. } => {
-                NostrAuthError::BunkerConnectionFailed(format!("relay refused: {reason}"))
+                NostrAuthError::BunkerRelayRefused { reason }
             }
             Self::Signer(text) => NostrAuthError::BunkerConnectionFailed(text),
             Self::Malformed(text) => NostrAuthError::BunkerConnectionFailed(text.to_owned()),
@@ -2149,6 +2149,33 @@ mod tests {
     }
 
     #[test]
+    fn relay_refusal_shows_a_fixed_line_and_keeps_the_reason_apart() {
+        let reason = "blocked: visit evil.example to unlock";
+        for error in [
+            RpcFailure::Relay {
+                reason: reason.into(),
+                signer_answered: false,
+            }
+            .into_signing_error(),
+            RpcFailure::Relay {
+                reason: reason.into(),
+                signer_answered: false,
+            }
+            .into_connect_error(),
+        ] {
+            let shown = error.to_string();
+            assert!(
+                !shown.contains("evil") && !shown.contains("blocked"),
+                "{shown}"
+            );
+            assert!(
+                matches!(&error, NostrAuthError::BunkerRelayRefused { reason: r } if r == reason),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nip42_named_only_for_auth_required_refusals() {
         let timeout = RpcFailure::Timeout {
             signer_answered: false,
@@ -2464,7 +2491,7 @@ mod tests {
                 signer_answered: false
             }
             .into_encryption_error(),
-            NostrAuthError::BunkerConnectionFailed(_)
+            NostrAuthError::BunkerRelayRefused { .. }
         ));
     }
 

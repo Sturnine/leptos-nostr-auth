@@ -104,7 +104,8 @@ impl AuthResult {
     /// - [`NostrAuthError::ExtensionNotFound`], [`NostrAuthError::ExtensionRejected`] and
     ///   [`NostrAuthError::SignerKeyMismatch`]: see [`Nip07Handle::nip44_encrypt`].
     /// - [`NostrAuthError::BunkerSessionClosed`], [`NostrAuthError::BunkerTimeout`],
-    ///   [`NostrAuthError::BunkerAuthRequired`] and [`NostrAuthError::BunkerConnectionFailed`]: see
+    ///   [`NostrAuthError::BunkerAuthRequired`], [`NostrAuthError::BunkerRelayRefused`] and
+    ///   [`NostrAuthError::BunkerConnectionFailed`]: see
     ///   [`BunkerSession::nip44_encrypt`].
     pub async fn nip44_encrypt(
         &self,
@@ -511,6 +512,14 @@ pub enum NostrAuthError {
     /// The WebSocket connection to the bunker failed.
     #[error("Bunker connection failed: {0}")]
     BunkerConnectionFailed(String),
+    /// The bunker's relay refused a request. The text is fixed, because relay frames are
+    /// unauthenticated and a hostile relay chooses `reason`; the modal shows only the fixed text.
+    #[error("The bunker's relay refused the request")]
+    BunkerRelayRefused {
+        /// The relay's text with control and invisible characters removed, at most 200 characters.
+        /// Untrusted: never show it as the app's own message.
+        reason: String,
+    },
     /// The bunker did not respond within the configured timeout.
     #[error("Bunker connection timed out")]
     BunkerTimeout,
