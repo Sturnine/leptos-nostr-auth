@@ -115,10 +115,9 @@ enum EscapeAction {
 
 const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> EscapeAction {
     match (composing, open, prompt_showing) {
-        (true, _, _) => EscapeAction::Nothing,
         (false, true, _) => EscapeAction::Close,
         (false, false, true) => EscapeAction::DismissPrompt,
-        (false, false, false) => EscapeAction::Nothing,
+        (true, _, _) | (false, false, false) => EscapeAction::Nothing,
     }
 }
 
@@ -511,26 +510,44 @@ fn approval_click_armed(shown_at_ms: f64, now_ms: f64) -> bool {
     now_ms - shown_at_ms >= AUTH_LINK_ARM_MS
 }
 
+/// A link without `href` cannot be opened by a middle click or a context-menu choice.
+fn approval_href(armed: bool, url: &str) -> Option<String> {
+    armed.then(|| url.to_owned())
+}
+
 /// The signer's approval link. A click link, never a popup, with the full URL as its text, because
 /// a hostile signer can send a phishing link.
 #[component]
 fn AuthUrlPrompt() -> impl IntoView {
     let shown_at = StoredValue::new(f64::INFINITY);
+    let (armed, set_armed) = signal(false);
+    let generation = StoredValue::new(0_u32);
     Effect::new(move |_| {
         if current_auth_url().is_some() {
             shown_at.set_value(js_sys::Date::now());
+            set_armed.set(false);
+            generation.update_value(|g| *g = g.wrapping_add(1));
+            let mine = generation.get_value();
+            set_timeout(
+                move || {
+                    if generation.get_value() == mine {
+                        set_armed.set(true);
+                    }
+                },
+                core::time::Duration::from_secs_f64(AUTH_LINK_ARM_MS / 1000.0),
+            );
         }
     });
     view! {
         {move || current_auth_url().map(|url| {
-            let href = url.clone();
             let host = auth_url_host(&url);
+            let shown = url.clone();
             view! {
                 <div data-nostr-auth-prompt="">
                     <p>"Your remote signer asks you to approve a pending request"</p>
                     {host.map(|host| view! { <p>"Approve at " <strong>{host}</strong></p> })}
                     <a
-                        href=href
+                        href=move || approval_href(armed.get(), &shown)
                         on:click=move |e| {
                             if !approval_click_armed(shown_at.get_value(), js_sys::Date::now()) {
                                 e.prevent_default();
@@ -1534,6 +1551,15 @@ mod tests {
         assert!(enter_submits("Enter", false));
         assert!(!enter_submits("Enter", true));
         assert!(!enter_submits("a", false));
+    }
+
+    #[test]
+    fn approval_link_has_no_href_until_armed() {
+        assert_eq!(approval_href(false, "https://s.example/a"), None);
+        assert_eq!(
+            approval_href(true, "https://s.example/a").as_deref(),
+            Some("https://s.example/a")
+        );
     }
 
     #[test]
