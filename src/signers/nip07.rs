@@ -99,6 +99,8 @@ mod imp {
 
     const STATIC_REJECTION: &str = "extension rejected the request";
 
+    const PROBE_MS: u32 = 100;
+
     /// Tells a signer at fault from stored data that can never restore, within one variant.
     const INVALID_KEY: &str = "the extension returned an invalid public key";
 
@@ -183,6 +185,9 @@ mod imp {
         Ok(Nip07Handle { public_key })
     }
 
+    /// A content script can inject `window.nostr` after the page has mounted, so the absence is
+    /// polled for within the same deadline before it is reported.
+    ///
     /// Dropping the losing `getPublicKey` future leaves its `JsFuture` callbacks alive until the
     /// extension answers: one pair per load, for an extension that never answers.
     pub(super) async fn get_public_key_within(
@@ -191,8 +196,16 @@ mod imp {
         use core::pin::pin;
         use futures::future::{Either, select};
         let timer = RpcTimer::start_ms(timeout_ms);
+        let mut deadline = JsFuture::from(timer.fired().clone());
+        while !method_is_callable(&["window", "nostr", "getPublicKey"]) {
+            let probe = RpcTimer::start_ms(PROBE_MS);
+            let probed = JsFuture::from(probe.fired().clone());
+            if let Either::Right(_) = select(probed, &mut deadline).await {
+                return Err(NostrAuthError::ExtensionNotFound);
+            }
+        }
         let answer = pin!(get_public_key());
-        match select(answer, JsFuture::from(timer.fired().clone())).await {
+        match select(answer, deadline).await {
             Either::Left((result, _)) => result,
             Either::Right(_) => Err(NostrAuthError::ExtensionTimeout),
         }

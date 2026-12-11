@@ -217,7 +217,8 @@ pub const EXTENSION_RESTORE_TIMEOUT_MS: u32 = 30_000;
 
 /// A passkey fails closed, never prompting (see [`begin_passkey_restore`]), and an ncryptsec never
 /// decrypts. The extension's answer is bounded by [`EXTENSION_RESTORE_TIMEOUT_MS`]; a timeout is
-/// `ExtensionTimeout`, and the caller keeps the session as for any failure.
+/// `ExtensionTimeout`, and the caller keeps the session as for any failure. An extension that has
+/// not injected `window.nostr` yet is waited for within that bound, then `ExtensionNotFound`.
 pub async fn restore_session(
     session: &PersistedSession,
     bunker_timeout_secs: u32,
@@ -1013,11 +1014,24 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
+    async fn extension_injected_after_mount_restores() {
+        crate::signers::test_ws::install();
+        js_sys::eval(&format!(
+            "delete globalThis.window.nostr; setTimeout(() => {{ globalThis.window.nostr = {{ getPublicKey: async () => '{USER}' }}; }}, 40);"
+        ))
+        .unwrap();
+        assert!(matches!(
+            restore_session_within(&extension_session(), 1, 2000).await,
+            Ok(AuthResult::Extension(_))
+        ));
+    }
+
+    #[wasm_bindgen_test]
     async fn extension_absent_is_not_found() {
         crate::signers::test_ws::install();
         js_sys::eval("delete globalThis.window;").unwrap();
         assert!(matches!(
-            restore_session(&extension_session(), 1).await,
+            restore_session_within(&extension_session(), 1, 150).await,
             Err(NostrAuthError::ExtensionNotFound)
         ));
     }
