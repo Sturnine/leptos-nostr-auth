@@ -23,8 +23,13 @@ pub(super) const MAX_BUNKER_RELAYS: usize = 5;
 /// Extra wait granted once to a request whose link a mounted modal can show.
 pub(super) const AUTH_URL_TIMEOUT_SECS: u32 = 300;
 pub(super) const SUBSCRIPTION_ID: &str = "nip46-persistent";
-/// A genuine response is at most about 88 KB of NIP-44 base64 plus its envelope.
-pub(super) const MAX_FRAME_CHARS: usize = 262_144;
+/// NIP-44 v2 refuses a longer plaintext.
+pub(super) const MAX_PLAINTEXT_BYTES: usize = 65_535;
+/// Base64 of a maximal NIP-44 v2 payload: version, nonce, 2-byte length, padded plaintext, MAC.
+const MAX_PAYLOAD_CHARS: usize = (1_usize + 32 + 2 + 65_536 + 32).div_ceil(3) * 4;
+/// The largest genuine frame is a maximal payload in a kind 24133 event, which the relay wraps in an
+/// `EVENT` frame; the rest of the frame is under 1 KiB.
+pub(super) const MAX_FRAME_CHARS: usize = MAX_PAYLOAD_CHARS + 1024;
 const MAX_AUTH_URL_BYTES: usize = 2048;
 
 const MALFORMED_RESPONSE: &str = "remote signer sent a malformed response";
@@ -33,6 +38,8 @@ const UNEXPECTED_RESULT: &str = "remote signer sent an unexpected result";
 /// Fixed text for a refused `auth_url`. It must never quote the URL.
 const REFUSED_AUTH_URL: &str = "remote signer sent an approval link that is not a safe https URL";
 const REQUEST_BUILD_FAILED: &str = "could not build the request";
+const REQUEST_TOO_LARGE: &str =
+    "request is too large for NIP-44 (65,535 bytes at most), so it was not sent";
 /// Fixed text for a socket that went away. A close carries nothing trusted.
 const SOCKET_LOST: &str = "relay connection lost";
 const SOCKET_REPLACED: &str = "relay connection replaced while this request was pending; the signer may still have received it, so check before retrying";
@@ -213,14 +220,13 @@ pub(super) fn request_event(
     remote: PublicKey,
     message: &NostrConnectMessage,
     created_at: Timestamp,
-) -> Option<Event> {
-    let content = nip44::encrypt(
-        keys.secret_key(),
-        &remote,
-        message.as_json(),
-        nip44::Version::V2,
-    )
-    .ok()?;
+) -> Result<Event, RpcFailure> {
+    let plaintext = message.as_json();
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        return Err(RpcFailure::TooLarge);
+    }
+    let content = nip44::encrypt(keys.secret_key(), &remote, plaintext, nip44::Version::V2)
+        .map_err(|_unbuilt| RpcFailure::Build)?;
     UnsignedEvent::new(
         keys.public_key(),
         created_at,
@@ -229,7 +235,7 @@ pub(super) fn request_event(
         content,
     )
     .finalize(keys)
-    .ok()
+    .map_err(|_unbuilt| RpcFailure::Build)
 }
 
 pub(super) fn subscribe_frame(client: PublicKey) -> String {
@@ -336,6 +342,8 @@ pub(super) enum RpcFailure {
     Malformed(&'static str),
     /// The request could not be built locally, which proves nothing about the socket.
     Build,
+    /// The request is over NIP-44's plaintext limit, so no signer could read it. Nothing was sent.
+    TooLarge,
     SessionClosed,
 }
 
@@ -371,6 +379,7 @@ impl fmt::Debug for RpcFailure {
             Self::Signer(text) => f.debug_tuple("Signer").field(text).finish(),
             Self::Malformed(text) => f.debug_tuple("Malformed").field(text).finish(),
             Self::Build => f.write_str("Build"),
+            Self::TooLarge => f.write_str("TooLarge"),
             Self::SessionClosed => f.write_str("SessionClosed"),
         }
     }
@@ -409,6 +418,7 @@ impl RpcFailure {
         match self {
             Self::Malformed(text) => NostrAuthError::SigningFailed(text.to_owned()),
             Self::Build => NostrAuthError::SigningFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::SigningFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::Signer(text) => NostrAuthError::SigningFailed(text),
             other => other.into_shared_error(),
         }
@@ -418,6 +428,7 @@ impl RpcFailure {
         match self {
             Self::Malformed(text) => NostrAuthError::EncryptionFailed(text.to_owned()),
             Self::Build => NostrAuthError::EncryptionFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::EncryptionFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::Signer(text) => NostrAuthError::EncryptionFailed(text),
             other => other.into_shared_error(),
         }
@@ -452,6 +463,7 @@ impl RpcFailure {
             Self::Signer(text) => NostrAuthError::BunkerConnectionFailed(text),
             Self::Malformed(text) => NostrAuthError::BunkerConnectionFailed(text.to_owned()),
             Self::Build => NostrAuthError::BunkerConnectionFailed(REQUEST_BUILD_FAILED.to_owned()),
+            Self::TooLarge => NostrAuthError::BunkerConnectionFailed(REQUEST_TOO_LARGE.to_owned()),
             Self::SessionClosed => NostrAuthError::BunkerSessionClosed,
         }
     }
@@ -928,8 +940,14 @@ impl<W> Inflight<W> {
     }
 
     /// Decide what a fired timer means. `presenter_mounted` is read at the timer rather than when
-    /// `auth_url` arrives, which covers a modal mounting during the wait.
-    pub(super) fn on_deadline(&mut self, id: &str, presenter_mounted: bool) -> DeadlineAction {
+    /// `auth_url` arrives, which covers a modal mounting during the wait. A link the user dismissed
+    /// is gone from `prompts`, and nothing is left to approve, so it counts as no presenter.
+    pub(super) fn on_deadline(
+        &mut self,
+        id: &str,
+        presenter_mounted: bool,
+        prompts: &PromptList,
+    ) -> DeadlineAction {
         let Some(entry) = self.entries.get_mut(id) else {
             return DeadlineAction::Timeout {
                 signer_answered: false,
@@ -940,7 +958,7 @@ impl<W> Inflight<W> {
                 signer_answered: false,
             };
         }
-        if !presenter_mounted {
+        if !presenter_mounted || !prompts.has(id) {
             return DeadlineAction::AuthRequired;
         }
         if entry.extended {
@@ -1365,6 +1383,26 @@ mod tests {
             Timestamp::from_secs(AT),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn request_event_refuses_over_the_nip44_limit() {
+        let fx = Fx::new(NostrConnectMethod::Nip44Encrypt);
+        let remote = fx.remote.public_key();
+        let at = Timestamp::from_secs(AT);
+        let message = |len: usize| {
+            let request = NostrConnectRequest::Nip44Encrypt {
+                public_key: remote,
+                text: "a".repeat(len),
+            };
+            request_message(ID.to_owned(), &request, DEFAULT_BUNKER_PERMS)
+        };
+        let base = message(0).as_json().len();
+        let limit = MAX_PLAINTEXT_BYTES - base;
+        let sent = request_event(&fx.client, remote, &message(limit), at).unwrap();
+        assert!(sent.content.len() <= MAX_FRAME_CHARS);
+        let refused = request_event(&fx.client, remote, &message(limit + 1), at);
+        assert!(matches!(refused, Err(RpcFailure::TooLarge)), "{refused:?}");
     }
 
     #[test]
@@ -1859,29 +1897,67 @@ mod tests {
             signer_answered: true,
         };
         let mut fx = Fx::new(NostrConnectMethod::Connect);
-        assert_eq!(fx.inflight.on_deadline(ID, true), no_answer);
-        assert_eq!(fx.inflight.on_deadline(ID, false), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, true, &shown()), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, false, &shown()), no_answer);
         seen(&mut fx);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
-        assert_eq!(fx.inflight.on_deadline(ID, true), DeadlineAction::Extend);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
+        assert_eq!(
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
         seen(&mut fx);
-        assert_eq!(fx.inflight.on_deadline(ID, true), answered);
-        assert_eq!(fx.inflight.on_deadline("missing", true), no_answer);
+        assert_eq!(fx.inflight.on_deadline(ID, true, &shown()), answered);
+        assert_eq!(
+            fx.inflight.on_deadline("missing", true, &shown()),
+            no_answer
+        );
+    }
+
+    fn shown() -> PromptList {
+        let mut prompts = PromptList::default();
+        prompts.upsert(
+            ID.to_owned(),
+            parse_auth_url("https://s.example/a").unwrap(),
+        );
+        prompts
+    }
+
+    #[test]
+    fn dismissed_prompt_is_treated_as_an_unmounted_presenter() {
+        let mut fx = Fx::new(NostrConnectMethod::SignEvent);
+        seen(&mut fx);
+        let mut prompts = shown();
+        prompts.remove_current();
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &prompts),
+            DeadlineAction::AuthRequired
+        );
+        let mut fx = Fx::new(NostrConnectMethod::SignEvent);
+        seen(&mut fx);
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
     }
 
     #[test]
     fn timeout_after_auth_url_does_not_advance() {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
         seen(&mut fx);
-        assert_eq!(fx.inflight.on_deadline(ID, true), DeadlineAction::Extend);
-        let DeadlineAction::Timeout { signer_answered } = fx.inflight.on_deadline(ID, true) else {
+        assert_eq!(
+            fx.inflight.on_deadline(ID, true, &shown()),
+            DeadlineAction::Extend
+        );
+        let DeadlineAction::Timeout { signer_answered } =
+            fx.inflight.on_deadline(ID, true, &shown())
+        else {
             unreachable!("expected a timeout");
         };
         let failure = fx.inflight.timeout_failure(signer_answered);
@@ -1979,7 +2055,7 @@ mod tests {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
         seen(&mut fx);
         assert_eq!(
-            fx.inflight.on_deadline(ID, false),
+            fx.inflight.on_deadline(ID, false, &shown()),
             DeadlineAction::AuthRequired
         );
         let failure = RpcFailure::AuthRequired;

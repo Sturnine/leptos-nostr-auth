@@ -929,8 +929,7 @@ mod imp {
                 self.remote_pubkey,
                 &message,
                 now_timestamp(),
-            )
-            .ok_or(RpcFailure::Build)?;
+            )?;
 
             let (woken, slot, waker): (_, _, RpcWaker) = wake_pair();
             self.conn
@@ -952,7 +951,11 @@ mod imp {
                     return outcome;
                 }
                 let mut inflight = self.conn.inflight.borrow_mut();
-                match inflight.on_deadline(&id, presenter_mounted()) {
+                let action = PROMPTS.with(|prompts| {
+                    prompts
+                        .with_untracked(|list| inflight.on_deadline(&id, presenter_mounted(), list))
+                });
+                match action {
                     DeadlineAction::Extend => wait_secs = AUTH_URL_TIMEOUT_SECS,
                     DeadlineAction::Timeout { signer_answered } => {
                         return Err(inflight.timeout_failure(signer_answered));
@@ -1017,6 +1020,25 @@ mod imp {
             );
             let err = BunkerSession::connect(&uri, 1).await.err().unwrap();
             assert!(!format!("{err:?}").contains("tok"), "{err:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn oversize_request_fails_at_once_and_sends_nothing() {
+            test_ws::install();
+            let s = session_on(&["wss://ok.example"]);
+            s.ensure_ws().await.unwrap();
+            let ws = test_ws::sockets().get(0);
+            test_ws::take_sent(&ws);
+            let event = format!(
+                r#"{{"kind":1,"content":"{}","tags":[],"created_at":1700000000}}"#,
+                "a".repeat(70_000)
+            );
+            let err = s.sign_event(&event).await.unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::SigningFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
         }
 
         #[wasm_bindgen_test]
