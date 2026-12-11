@@ -245,10 +245,11 @@ mod imp {
     use crate::signers::event_contract::{checked_event, prepare};
     use crate::signers::nip46_protocol::{
         AUTH_URL_TIMEOUT_SECS, AttemptLog, BunkerTarget, DeadlineAction, Effect, Handshake,
-        HttpsUrl, Inflight, MAX_FRAME_CHARS, Peer, PromptList, RECONNECT_CANCELLED, ReconnectGate,
-        ReconnectOutcome, ReconnectWaker, RpcFailure, connect_request, connect_result, event_frame,
-        needs_connect, nip44_result, parse_bunker_uri, persisted_uri, public_key_result,
-        request_event, request_message, rotate_to_front, signed_event_result, subscribe_frame,
+        HttpsUrl, Inflight, MAX_FRAME_CHARS, Overlay, Peer, PromptList, RECONNECT_CANCELLED,
+        ReconnectGate, ReconnectOutcome, ReconnectWaker, RpcFailure, connect_request,
+        connect_result, event_frame, needs_connect, nip44_result, parse_bunker_uri, persisted_uri,
+        public_key_result, request_event, request_message, rotate_to_front, signed_event_result,
+        subscribe_frame,
     };
     use crate::types::NostrAuthError;
 
@@ -490,11 +491,21 @@ mod imp {
         }
     }
 
+    fn page_overlay() -> Overlay {
+        // `web_sys` panics off wasm, where native tests reach restore.
+        if !cfg!(target_arch = "wasm32") {
+            return Overlay::None;
+        }
+        web_sys::window()
+            .and_then(|w| w.location().hostname().ok())
+            .map_or(Overlay::None, |host| Overlay::of_hostname(&host))
+    }
+
     pub(super) async fn connect(
         uri: &str,
         timeout_secs: u32,
     ) -> Result<BunkerSession, NostrAuthError> {
-        let target = parse_bunker_uri(uri)?;
+        let target = parse_bunker_uri(uri, page_overlay())?;
         let handshake = Handshake::Pair {
             secret: target.secret.clone(),
         };
@@ -512,7 +523,7 @@ mod imp {
     ) -> Result<BunkerSession, NostrAuthError> {
         let secret_key = SecretKey::from_hex(client_secret_hex)
             .map_err(|e| NostrAuthError::BunkerConnectionFailed(e.to_string()))?;
-        let target = parse_bunker_uri(uri_without_secret)?;
+        let target = parse_bunker_uri(uri_without_secret, page_overlay())?;
         BunkerSession::connect_with_keys(
             target,
             timeout_secs,

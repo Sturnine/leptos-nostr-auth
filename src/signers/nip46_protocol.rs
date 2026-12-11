@@ -11,7 +11,7 @@ use nostr::nips::nip44;
 use nostr::nips::nip46::{
     NostrConnectMessage, NostrConnectMethod, NostrConnectRequest, NostrConnectUri, ResponseResult,
 };
-use nostr::types::url::RelayUrlScheme;
+use nostr::types::url::{Host, RelayUrlScheme};
 use nostr::types::{RelayUrl, Timestamp, Url};
 use serde::Deserialize;
 
@@ -47,8 +47,39 @@ pub(super) struct BunkerTarget {
     pub(super) secret: Option<String>,
 }
 
+/// The overlay network the page itself is served from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overlay {
+    None,
+    Onion,
+    I2p,
+}
+
+impl Overlay {
+    pub(super) fn of_hostname(hostname: &str) -> Self {
+        Self::suffix_of(hostname).unwrap_or(Self::None)
+    }
+
+    fn suffix_of(host: &str) -> Option<Self> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.strip_suffix(".onion").is_some() {
+            Some(Self::Onion)
+        } else if host.strip_suffix(".i2p").is_some() {
+            Some(Self::I2p)
+        } else {
+            None
+        }
+    }
+
+    /// Tor and I2P encrypt the hop themselves, so `ws://` to a relay of the page's own overlay adds no exposure.
+    fn allows_plaintext(self, relay: &RelayUrl) -> bool {
+        self != Self::None
+            && matches!(relay.host(), Some(Host::Domain(host)) if Self::suffix_of(host) == Some(self))
+    }
+}
+
 /// Error texts are fixed, so they cannot quote the secret.
-pub(super) fn parse_bunker_uri(uri: &str) -> Result<BunkerTarget, NostrAuthError> {
+pub(super) fn parse_bunker_uri(uri: &str, origin: Overlay) -> Result<BunkerTarget, NostrAuthError> {
     if uri.starts_with("nostrconnect://") {
         return Err(NostrAuthError::InvalidBunkerUri(
             "nostrconnect:// (client-initiated pairing) is not yet supported — \
@@ -82,10 +113,9 @@ pub(super) fn parse_bunker_uri(uri: &str) -> Result<BunkerTarget, NostrAuthError
     if relays.is_empty() {
         return Err(NostrAuthError::InvalidBunkerUri("missing relay URL".into()));
     }
-    if relays
-        .iter()
-        .any(|r| r.scheme() == RelayUrlScheme::Ws && !r.is_localhost())
-    {
+    if relays.iter().any(|r| {
+        r.scheme() == RelayUrlScheme::Ws && !r.is_localhost() && !origin.allows_plaintext(r)
+    }) {
         return Err(NostrAuthError::InvalidBunkerUri(
             "relay must use wss://".into(),
         ));
@@ -1994,6 +2024,10 @@ mod tests {
         }
     }
 
+    fn parse_clearnet(uri: &str) -> Result<BunkerTarget, NostrAuthError> {
+        parse_bunker_uri(uri, Overlay::None)
+    }
+
     fn uri(fx_remote: &PublicKey, query: &str) -> String {
         format!("bunker://{}?{query}", fx_remote.to_hex())
     }
@@ -2001,7 +2035,7 @@ mod tests {
     #[test]
     fn two_relays_retained_in_order_without_duplicates() {
         let remote = Keys::generate().public_key();
-        let target = parse_bunker_uri(&uri(
+        let target = parse_clearnet(&uri(
             &remote,
             "relay=wss%3A%2F%2Fa.example&relay=wss%3A%2F%2Fb.example&relay=wss%3A%2F%2Fa.example",
         ))
@@ -2014,10 +2048,39 @@ mod tests {
     #[test]
     fn bunker_uri_refuses_plaintext_relay() {
         let remote = Keys::generate().public_key().to_hex();
-        let uri = format!("bunker://{remote}?relay=ws%3A%2F%2Frelay.example.com");
-        assert!(parse_bunker_uri(&uri).is_err(), "ws:// relay accepted");
-        let local = format!("bunker://{remote}?relay=ws%3A%2F%2Flocalhost%3A7777");
-        assert!(parse_bunker_uri(&local).is_ok(), "loopback relay refused");
+        let with = |relay: &str, origin| {
+            let uri = format!(
+                "bunker://{remote}?relay={}",
+                relay.replace("://", "%3A%2F%2F")
+            );
+            parse_bunker_uri(&uri, origin).is_ok()
+        };
+        let (none, onion, i2p) = (Overlay::None, Overlay::Onion, Overlay::I2p);
+        assert!(
+            !with("ws://relay.example.com", none),
+            "ws:// relay accepted"
+        );
+        assert!(with("ws://localhost:7777", none), "loopback relay refused");
+        assert!(!with("ws://relay.example.com", onion));
+        assert!(!with("ws://192.168.1.5", onion));
+        assert!(
+            !with("ws://x.onion", none),
+            "onion relay on a clearnet origin"
+        );
+        assert!(!with("ws://x.i2p", none));
+        assert!(
+            with("ws://x.onion", onion),
+            "onion relay on an onion origin refused"
+        );
+        assert!(with("ws://x.onion.", onion), "trailing dot");
+        assert!(
+            with("ws://x.b32.i2p", i2p),
+            "i2p relay on an i2p origin refused"
+        );
+        assert!(!with("ws://x.onion", i2p), "cross-overlay");
+        assert!(!with("ws://x.i2p", onion), "cross-overlay");
+        assert!(!with("ws://evilonion", onion), "suffix needs a dot");
+        assert!(with("ws://localhost:7777", onion));
     }
 
     fn relay_query(count: usize) -> String {
@@ -2030,26 +2093,26 @@ mod tests {
     #[test]
     fn relay_cap() {
         let remote = Keys::generate().public_key();
-        assert!(parse_bunker_uri(&uri(&remote, &relay_query(5))).is_ok());
+        assert!(parse_clearnet(&uri(&remote, &relay_query(5))).is_ok());
         let refused = uri(&remote, &format!("{}&secret=hush", relay_query(6)));
-        let text = parse_bunker_uri(&refused).err().unwrap().to_string();
+        let text = parse_clearnet(&refused).err().unwrap().to_string();
         assert!(text.contains("too many relays, the limit is 5"));
         assert!(!text.contains("hush") && !text.contains("r0.example"));
         let dup = format!("{}&relay=wss%3A%2F%2Fr0.example", relay_query(5));
-        assert!(parse_bunker_uri(&uri(&remote, &dup)).is_ok());
+        assert!(parse_clearnet(&uri(&remote, &dup)).is_ok());
     }
 
     #[test]
     fn persisted_uri_round_trips_without_secret() {
         let remote = Keys::generate().public_key();
-        let target = parse_bunker_uri(&uri(
+        let target = parse_clearnet(&uri(
             &remote,
             "relay=wss%3A%2F%2Fa.example&relay=ws%3A%2F%2Flocalhost%2Fpath&secret=hush",
         ))
         .unwrap();
         let stored = persisted_uri(&target.remote, &target.relays).unwrap();
         assert!(!stored.contains("hush") && !stored.contains("secret"));
-        let again = parse_bunker_uri(&stored).unwrap();
+        let again = parse_clearnet(&stored).unwrap();
         assert_eq!(again.relays, target.relays);
         assert!(again.secret.is_none());
     }
@@ -2058,7 +2121,7 @@ mod tests {
     fn stored_uri_secret_is_ignored() {
         let remote = Keys::generate().public_key();
         let target =
-            parse_bunker_uri(&uri(&remote, "relay=wss%3A%2F%2Fa.example&secret=hush")).unwrap();
+            parse_clearnet(&uri(&remote, "relay=wss%3A%2F%2Fa.example&secret=hush")).unwrap();
         assert!(!needs_connect(&Handshake::Restore, false));
         let request = connect_request(&Handshake::Restore, remote);
         assert_eq!(
@@ -2104,7 +2167,7 @@ mod tests {
             "bunker://?secret=hush".to_owned(),
             "other://x?secret=hush".to_owned(),
         ] {
-            let text = parse_bunker_uri(&bad).err().unwrap().to_string();
+            let text = parse_clearnet(&bad).err().unwrap().to_string();
             assert!(!text.contains("hush"), "{text}");
         }
     }
@@ -2112,7 +2175,7 @@ mod tests {
     #[test]
     fn bunker_uri_rejects_off_curve_remote() {
         let bad = crate::signers::signer_traits::tests::off_curve();
-        let got = parse_bunker_uri(&uri(&bad, "relay=wss%3A%2F%2Fa.example&secret=hush"));
+        let got = parse_clearnet(&uri(&bad, "relay=wss%3A%2F%2Fa.example&secret=hush"));
         let text = got.err().unwrap().to_string();
         assert_eq!(text, "Invalid bunker URI: invalid URI");
     }
@@ -2124,13 +2187,13 @@ mod tests {
             "bunker://{}?relay=wss%3A%2F%2Fa.example",
             remote.to_hex().to_uppercase()
         );
-        assert_eq!(parse_bunker_uri(&upper).unwrap().remote, remote);
+        assert_eq!(parse_clearnet(&upper).unwrap().remote, remote);
     }
 
     #[test]
     fn uri_error_texts_unchanged() {
         let remote = Keys::generate().public_key();
-        let text = |input: &str| parse_bunker_uri(input).err().unwrap().to_string();
+        let text = |input: &str| parse_clearnet(input).err().unwrap().to_string();
         assert!(text("nostrconnect://x").contains("nostrconnect:// (client-initiated pairing)"));
         assert_eq!(
             text("hello"),

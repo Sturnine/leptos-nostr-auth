@@ -243,8 +243,9 @@ platform, security key or another device.
 
 ## Bunkers (NIP-46)
 
-- A `bunker://` URI may list up to five relays, which must be `wss://` (`ws://` only on
-  localhost). A URI's one-time secret may be spent after a failed or cancelled try, so a retry can
+- A `bunker://` URI may list up to five relays, which must be `wss://`. `ws://` is accepted only on
+  localhost, and for a `.onion` or `.i2p` relay when the page itself is served from the same overlay
+  (a saved one is refused again on a clearnet origin). A URI's one-time secret may be spent after a failed or cancelled try, so a retry can
   need a new URI.
 - A signer that asks for approval with an `auth_url` gets a link in the modal (never a popup). It
   shows even while the modal is closed. Mount exactly one modal (the provider already has one):
@@ -550,7 +551,8 @@ The changes most apps hit:
 - Logout or a new login ends a bunker session for good, including clones you kept
   (`BunkerSessionClosed`).
 - Raw `nsec` paste also needs `LoginMethod::RawNsec` in `allowed_methods`.
-- Bunker `ws://` relays are refused except on localhost, and `ncryptsec` keys with `log_n` above 18
+- Bunker `ws://` relays are refused except on localhost and, on a `.onion` or `.i2p` page, relays of that
+  same overlay, and `ncryptsec` keys with `log_n` above 18
   are refused (`InvalidNcryptsec`): "this key's scrypt cost (log_n 19) is above the supported
   maximum of 18; re-encrypt it with a lower log_n".
 - `NostrAuthConfig` gained `ncryptsec_worker_url`, so struct literals that list every field need
