@@ -589,6 +589,7 @@ mod imp {
                 );
             }
         }
+
         #[wasm_bindgen_test]
         fn missing_raw_id_is_rejected() {
             let fake = js_sys::eval(&format!(
