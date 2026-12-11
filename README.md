@@ -253,6 +253,9 @@ platform, security key or another device.
   each mounted modal shows the same link. With none mounted the request fails at its timeout with
   `BunkerAuthRequired`. With a link, a request
   waits an extra 300 s. The longest call bounds are on `bunker_timeout_secs` on docs.rs.
+- A bunker request over 65,535 bytes (NIP-44 v2's limit) fails at once and is not sent, so a very
+  long event cannot be signed through a bunker. A dismissed approval link ends its wait at the
+  deadline with `BunkerAuthRequired`.
 - The first NIP-44 call on a session that has not signed yet first asks the signer to sign an
   unpublished check event. Some signers ask the user to approve it.
 - A saved bunker session keeps its pairing key (not the Nostr key) in localStorage, in clear. It
