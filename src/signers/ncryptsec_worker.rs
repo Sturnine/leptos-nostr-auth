@@ -315,28 +315,49 @@ mod imp {
     /// slower than the timer also starts scrypt before the paint.
     async fn yield_for_paint() {
         // rAF never fires in a hidden tab, so a backgrounded login would otherwise stall until refocus.
-        const PAINT_WAIT_MS: i32 = 200;
+        const PAINT_WAIT_MS: u32 = 200;
         let Some(window) = web_sys::window() else {
             return;
         };
-        let promise = js_sys::Promise::new(&mut |resolve, _| {
-            let second_frame = {
-                let resolve = resolve.clone();
-                Closure::once_into_js(move || {
-                    let _ = resolve.call0(&JsValue::UNDEFINED);
-                })
-            };
-            let first_frame = {
-                let window = window.clone();
-                Closure::once_into_js(move || {
-                    let _ = window.request_animation_frame(second_frame.unchecked_ref());
-                })
-            };
-            let _ = window.request_animation_frame(first_frame.unchecked_ref());
-            let _ = window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, PAINT_WAIT_MS);
+        let (promise, resolve, _) = make_rpc_promise();
+        let second_frame = Closure::once(move || {
+            let _ = resolve.call0(&JsValue::UNDEFINED);
         });
-        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        let frame = Rc::new(Cell::new(None));
+        let _cancel = CancelFrame {
+            window: window.clone(),
+            frame: Rc::clone(&frame),
+        };
+        let first_frame = {
+            let window = window.clone();
+            let frame = Rc::clone(&frame);
+            let second = second_frame
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
+            Closure::once(move || frame.set(window.request_animation_frame(&second).ok()))
+        };
+        frame.set(
+            window
+                .request_animation_frame(first_frame.as_ref().unchecked_ref())
+                .ok(),
+        );
+        let timer = RpcTimer::start_ms(PAINT_WAIT_MS);
+        let _ = JsFuture::from(Promise::race(&Array::of2(&promise, timer.fired()))).await;
+    }
+
+    /// A frame callback left pending after its closure drops would throw when it fires.
+    struct CancelFrame {
+        window: web_sys::Window,
+        frame: Rc<Cell<Option<i32>>>,
+    }
+
+    impl Drop for CancelFrame {
+        fn drop(&mut self) {
+            if let Some(id) = self.frame.take() {
+                let _ = self.window.cancel_animation_frame(id);
+            }
+        }
     }
 
     async fn fallback(
@@ -366,7 +387,6 @@ mod imp {
         let Some(url) = worker_url else {
             return fallback(FallbackCause::NoUrl, ncryptsec, password).await;
         };
-        // Before `RpcTimer::start`, which unwraps `window`: under Node `new Worker` throws.
         let Some(worker) = spawn(url) else {
             return fallback(FallbackCause::ConstructorThrew, ncryptsec, password).await;
         };
@@ -573,6 +593,20 @@ mod imp {
                 matches!(outcome, Some(Err(NostrAuthError::NcryptsecDecryptAborted))),
                 "the reply wait is unbounded or wrong: {outcome:?}"
             );
+        }
+
+        #[wasm_bindgen_test]
+        async fn paint_wait_cancels_the_frame_when_the_timer_wins() {
+            eval(
+                "globalThis.window = globalThis; \
+                 globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
+                 globalThis.__raf = []; globalThis.__cancelled = []; \
+                 globalThis.requestAnimationFrame = (cb) => globalThis.__raf.push(cb); \
+                 globalThis.cancelAnimationFrame = (id) => globalThis.__cancelled.push(id);",
+            );
+            yield_for_paint().await;
+            let cancelled = eval("globalThis.__cancelled.join()");
+            assert_eq!(cancelled.as_string().unwrap(), "1");
         }
 
         #[wasm_bindgen_test]
