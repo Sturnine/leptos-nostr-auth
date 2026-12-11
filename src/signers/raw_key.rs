@@ -18,7 +18,9 @@ fn check_cost(encrypted: &EncryptedSecretKey) -> Result<(), NostrAuthError> {
 
 pub fn parse_ncryptsec(ncryptsec: &str) -> Result<EncryptedSecretKey, NostrAuthError> {
     let pasted = ncryptsec.trim();
-    if pasted.starts_with("nsec1")
+    if pasted
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nsec1"))
         || (pasted.len() == 64 && pasted.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(NostrAuthError::InvalidNcryptsec(
@@ -272,6 +274,7 @@ mod tests {
             .unwrap();
         for pasted in [
             nsec.as_str(),
+            &nsec.to_uppercase(),
             SECRET_KEY_HEX,
             &format!(" {SECRET_KEY_HEX}\n"),
         ] {
