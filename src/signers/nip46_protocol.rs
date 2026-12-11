@@ -24,8 +24,8 @@ pub(super) const MAX_BUNKER_RELAYS: usize = 5;
 pub(super) const AUTH_URL_TIMEOUT_SECS: u32 = 300;
 pub(super) const SUBSCRIPTION_ID: &str = "nip46-persistent";
 /// NIP-44's 2-byte length prefix holds at most 65,535 bytes. A longer plaintext needs the extended
-/// 6-byte prefix, which signers written before it cannot decrypt, so no request, and no answer a
-/// request draws, goes past it.
+/// 6-byte prefix, which signers written before it cannot decrypt, so no request goes past it, nor
+/// any `sign_event` or `nip44_encrypt` answer.
 pub(super) const MAX_PLAINTEXT_BYTES: usize = 65_535;
 /// Longest `nip44_encrypt` text whose answer still fits in `MAX_PLAINTEXT_BYTES`.
 const MAX_NIP44_ENCRYPT_TEXT_BYTES: usize = 40_960;
@@ -34,9 +34,10 @@ const MAX_SIGN_EVENT_BYTES: usize = MAX_PLAINTEXT_BYTES - 1024;
 /// Base64 of a maximal NIP-44 v2 payload: version, nonce, 2-byte length, padded plaintext, MAC.
 #[cfg(test)]
 const MAX_PAYLOAD_CHARS: usize = (1_usize + 32 + 2 + 65_536 + 32).div_ceil(3) * 4;
-/// Bounds the work a hostile frame can cause. The largest genuine response, a `nip44_encrypt` answer
-/// whose request is at the cap, is about 132 K chars in extended-prefix form.
-pub(super) const MAX_FRAME_CHARS: usize = 262_144;
+/// Bounds the work a hostile frame can cause. The largest genuine answer is a `nip44_decrypt` of a
+/// 40,960-byte message of control characters, which JSON escapes six-fold into an extended-prefix
+/// payload of about 350 K chars.
+pub(super) const MAX_FRAME_CHARS: usize = 524_288;
 const MAX_AUTH_URL_BYTES: usize = 2048;
 
 const MALFORMED_RESPONSE: &str = "remote signer sent a malformed response";
@@ -1473,6 +1474,16 @@ mod tests {
         let event = fx.response(&"a".repeat(70_000));
         let got = frame(&event);
         assert!(got.len() > 88_496, "{}", got.len());
+        assert!(only_outcome(fx.feed(&got)).is_ok());
+        assert!(!fx.pending());
+    }
+
+    #[test]
+    fn escape_heavy_decrypt_answer_settles() {
+        let mut fx = Fx::new(NostrConnectMethod::Nip44Decrypt);
+        let event = fx.response(&"\\u0001".repeat(40_960));
+        let got = frame(&event);
+        assert!(got.len() > 262_144, "{}", got.len());
         assert!(only_outcome(fx.feed(&got)).is_ok());
         assert!(!fx.pending());
     }
@@ -3063,7 +3074,7 @@ mod tests {
         let frame = format!(
             r#"["OK","{}",false,"{}"]"#,
             id.to_hex(),
-            "x".repeat(300_000)
+            "x".repeat(MAX_FRAME_CHARS)
         );
         assert!(
             inflight.on_frame(&frame, &peer).is_empty(),

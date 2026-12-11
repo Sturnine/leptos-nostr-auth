@@ -258,8 +258,8 @@ platform, security key or another device.
 - A bunker request over 65,535 bytes, or one whose answer would be (a `sign_event` within 1 KiB of
   that), fails at once and is not sent, and so does a `nip44_encrypt` or `nip44_decrypt` of a
   message over 40,960 bytes: longer NIP-44 messages need its extended length prefix, which older
-  signers cannot read. A dismissed
-  approval link ends its wait at the deadline with `BunkerAuthRequired`.
+  signers cannot read. A dismissed approval link ends its wait at the deadline with
+  `BunkerAuthRequired`.
 - The first NIP-44 call on a session that has not signed yet first asks the signer to sign an
   unpublished check event. Some signers ask the user to approve it.
 - A saved bunker session keeps its pairing key (not the Nostr key) in localStorage, in clear. It
