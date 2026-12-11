@@ -113,17 +113,23 @@ enum EscapeAction {
     Nothing,
 }
 
-const fn escape_action(open: bool, prompt_showing: bool) -> EscapeAction {
-    match (open, prompt_showing) {
-        (true, _) => EscapeAction::Close,
-        (false, true) => EscapeAction::DismissPrompt,
-        (false, false) => EscapeAction::Nothing,
+const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> EscapeAction {
+    match (composing, open, prompt_showing) {
+        (true, _, _) => EscapeAction::Nothing,
+        (false, true, _) => EscapeAction::Close,
+        (false, false, true) => EscapeAction::DismissPrompt,
+        (false, false, false) => EscapeAction::Nothing,
     }
 }
 
 /// A press that began on the panel and ended on the backdrop clicks their common ancestor, the backdrop.
 const fn backdrop_closes(pressed_on_backdrop: bool, clicked_on_backdrop: bool) -> bool {
     pressed_on_backdrop && clicked_on_backdrop
+}
+
+/// Enter that confirms an IME candidate must not submit.
+fn enter_submits(key: &str, composing: bool) -> bool {
+    !composing && key == "Enter"
 }
 
 fn has_more_options(methods: &[LoginMethod]) -> bool {
@@ -342,7 +348,11 @@ pub fn NostrAuthModal(
     let _ = use_event_listener(use_window(), leptos::ev::keydown, {
         move |e| {
             if e.key() == "Escape" && config.get_value().close_on_escape {
-                match escape_action(open.get_untracked(), untrack(current_auth_url).is_some()) {
+                match escape_action(
+                    e.is_composing(),
+                    open.get_untracked(),
+                    untrack(current_auth_url).is_some(),
+                ) {
                     EscapeAction::Close => close(),
                     EscapeAction::DismissPrompt => dismiss_auth_prompt(),
                     EscapeAction::Nothing => {}
@@ -895,7 +905,7 @@ fn StepBunker(
                 prop:value=move || uri.get()
                 on:keydown={
                     move |e: web_sys::KeyboardEvent| {
-                        if e.key() == "Enter" { connect(); }
+                        if enter_submits(&e.key(), e.is_composing()) { connect(); }
                     }
                 }
             />
@@ -1037,7 +1047,7 @@ fn StepReadOnly(
                 on:input=move |e| replace_secret(set_input, event_target_value(&e))
                 prop:value=move || input.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if e.key() == "Enter" { submit(); }
+                    if enter_submits(&e.key(), e.is_composing()) { submit(); }
                 }
             />
 
@@ -1093,7 +1103,7 @@ fn PasswordInput(
             on:input=move |e| replace_secret(set_password, event_target_value(&e))
             prop:value=move || password.get()
             on:keydown=move |e: web_sys::KeyboardEvent| {
-                if e.key() == "Enter" { on_submit(); }
+                if enter_submits(&e.key(), e.is_composing()) { on_submit(); }
             }
         />
     }
@@ -1384,7 +1394,7 @@ fn StepRawNsec(
                 on:input=move |e| replace_secret(set_nsec, event_target_value(&e))
                 prop:value=move || nsec.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
-                    if e.key() == "Enter" { import(); }
+                    if enter_submits(&e.key(), e.is_composing()) { import(); }
                 }
             />
             <button
@@ -1501,10 +1511,13 @@ mod tests {
 
     #[test]
     fn escape_action_table() {
-        assert_eq!(escape_action(true, false), EscapeAction::Close);
-        assert_eq!(escape_action(true, true), EscapeAction::Close);
-        assert_eq!(escape_action(false, true), EscapeAction::DismissPrompt);
-        assert_eq!(escape_action(false, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(false, true, false), EscapeAction::Close);
+        assert_eq!(escape_action(false, true, true), EscapeAction::Close);
+        assert_eq!(
+            escape_action(false, false, true),
+            EscapeAction::DismissPrompt
+        );
+        assert_eq!(escape_action(false, false, false), EscapeAction::Nothing);
     }
 
     #[test]
@@ -1512,6 +1525,15 @@ mod tests {
         assert!(backdrop_closes(true, true));
         assert!(!backdrop_closes(false, true));
         assert!(!backdrop_closes(true, false));
+    }
+
+    #[test]
+    fn ime_composition_keys_do_nothing() {
+        assert_eq!(escape_action(true, true, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(true, false, true), EscapeAction::Nothing);
+        assert!(enter_submits("Enter", false));
+        assert!(!enter_submits("Enter", true));
+        assert!(!enter_submits("a", false));
     }
 
     #[test]
