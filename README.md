@@ -546,6 +546,21 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 | [`basic-csr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/basic-csr) | CSR with Trunk, signing | `cd examples/basic-csr && trunk serve` |
 | [`with-axum-ssr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/with-axum-ssr) | SSR and hydration with cargo-leptos and Axum, a strict CSP | `cd examples/with-axum-ssr && cargo leptos serve` |
 
+## Upgrading from 0.3
+
+What breaks:
+
+- `NostrAuthConfig` gained `bunker_perms`, so struct literals that list every field need
+  `..Default::default()`. The default requests the same permissions as before.
+- A relay that refuses a bunker request is now `BunkerRelayRefused { reason }`, not
+  `BunkerConnectionFailed`. Match it, and treat `reason` as untrusted relay text.
+- Read-only sign-in refuses a 64-character hex key, which 0.3 accepted. Paste an `npub` or
+  `nprofile` (`HexPublicKey`).
+- `LoginMethod::all()` lists `Ncryptsec` before `ReadOnly`. The modal fixes the order it shows, so
+  `allowed_methods` only picks which methods appear.
+- A bunker request over the size limits now fails at once and is not sent (see
+  [Bunkers](#bunkers-nip-46)).
+
 ## Upgrading from 0.1
 
 The changes most apps hit:
@@ -564,8 +579,6 @@ The changes most apps hit:
   same overlay, and `ncryptsec` keys with `log_n` above 18
   are refused (`InvalidNcryptsec`): "this key's scrypt cost (log_n 19) is above the supported
   maximum of 18; re-encrypt it with a lower log_n".
-- `NostrAuthConfig` gained `bunker_perms`, so struct literals that list every field need
-  `..Default::default()`. The default requests the same permissions as before.
 - `NostrAuthConfig` gained `ncryptsec_worker_url`, so struct literals that list every field need
   `..Default::default()`. Until you set up the worker, `ncryptsec` decryption stays on the main
   thread (see
