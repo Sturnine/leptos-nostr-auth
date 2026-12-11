@@ -275,6 +275,16 @@ async fn restore_session_within(
     }
 }
 
+/// Whether a finished restore signs the user in. A click that ends otherwise must show the modal.
+pub fn restore_lands(
+    stored: Option<&PersistedSession>,
+    result: &Result<AuthResult, NostrAuthError>,
+) -> bool {
+    result
+        .as_ref()
+        .is_ok_and(|restored| restore_is_current(stored, restored))
+}
+
 /// Another tab can store a different identity while a restore runs.
 pub fn restore_is_current(stored: Option<&PersistedSession>, restored: &AuthResult) -> bool {
     stored.is_some_and(|s| {
@@ -671,6 +681,24 @@ pub mod tests {
         for (stored, want) in cases {
             assert_eq!(restore_is_current(Some(&stored), &unlocked), want);
         }
+    }
+
+    #[test]
+    fn dropped_restore_does_not_land() {
+        let read_only = || {
+            AuthResult::ReadOnly(ReadOnlyHandle {
+                public_key: PublicKey::from_hex(USER).unwrap(),
+            })
+        };
+        let stored = session(USER, PersistedMethod::ReadOnly);
+        let other = session(OTHER, PersistedMethod::ReadOnly);
+        assert!(restore_lands(Some(&stored), &Ok(read_only())));
+        assert!(!restore_lands(Some(&other), &Ok(read_only())));
+        assert!(!restore_lands(None, &Ok(read_only())));
+        assert!(!restore_lands(
+            Some(&stored),
+            &Err(NostrAuthError::ExtensionNotFound)
+        ));
     }
 
     #[test]
