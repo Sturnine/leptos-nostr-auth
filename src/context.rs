@@ -16,7 +16,7 @@ use crate::platform::{effective_rp_id, page_has_been_active, prompt_allowed};
 use crate::storage::{
     LoginStorageAction, NcryptsecId, RestorePlan, awaited_session, begin_passkey_restore,
     initial_restoring, is_logout_storage_event, is_ncryptsec_of, locked_session_of,
-    login_storage_action, restore_is_current, restore_plan, restore_session,
+    login_storage_action, restore_lands, restore_plan, restore_session,
 };
 use crate::types::{
     AuthResult, LockedSession, NostrAuthConfig, NostrAuthError, PersistedSession, npub_or_hex,
@@ -200,7 +200,8 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 /// - `restore_error` can go stale if another tab logs in persistably while this tab stays logged
 ///   out.
 /// - A persistable login in another tab during a held passkey prompt does not cancel the prompt.
-///   Its result lands here while the other identity is stored.
+///   A login's result lands here while the other identity is stored. A restore's result is dropped,
+///   and the login click opens the modal.
 ///
 /// # Example
 /// ```rust,no_run
@@ -328,9 +329,10 @@ pub fn NostrAuthProvider(
     );
 
     let land_restore = move |result: Result<AuthResult, NostrAuthError>| {
+        let landed = restore_lands(stored_session.get_untracked().as_ref(), &result);
         match result {
             Ok(result) => {
-                if restore_is_current(stored_session.get_untracked().as_ref(), &result) {
+                if landed {
                     replace_auth(auth, set_auth, Some(result));
                 } else {
                     result.close_session();
@@ -345,6 +347,7 @@ pub fn NostrAuthProvider(
             }
         }
         set_restoring.set(false);
+        landed
     };
 
     // Reads storage afresh, because a logout during the consumer's first render runs before this.
@@ -416,12 +419,10 @@ pub fn NostrAuthProvider(
                 set_restore_error.set(None);
                 set_restoring.set(true);
                 spawn_local(async move {
-                    if let Ok(result) = Abortable::new(pending.finish(), registration).await {
-                        let failed = result.is_err();
-                        land_restore(result);
-                        if failed {
-                            set_show_modal.set(true);
-                        }
+                    if let Ok(result) = Abortable::new(pending.finish(), registration).await
+                        && !land_restore(result)
+                    {
+                        set_show_modal.set(true);
                     }
                 });
             }
