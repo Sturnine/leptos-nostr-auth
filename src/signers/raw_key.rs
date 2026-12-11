@@ -17,6 +17,14 @@ fn check_cost(encrypted: &EncryptedSecretKey) -> Result<(), NostrAuthError> {
 }
 
 pub fn parse_ncryptsec(ncryptsec: &str) -> Result<EncryptedSecretKey, NostrAuthError> {
+    let pasted = ncryptsec.trim();
+    if pasted.starts_with("nsec1")
+        || (pasted.len() == 64 && pasted.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(NostrAuthError::InvalidNcryptsec(
+            "this is an unencrypted secret key; it was not used or kept".into(),
+        ));
+    }
     let encrypted = EncryptedSecretKey::from_bech32(ncryptsec)
         .map_err(|e| NostrAuthError::InvalidNcryptsec(e.to_string()))?;
     check_cost(&encrypted)?;
@@ -183,6 +191,7 @@ mod tests {
         "672a31bfc59d3f04548ec9b7daeeba2f61814e8ccc40448045007f5479f693a3";
 
     const SECRET_KEY_HEX: &str = "3501454135014541350145413501453fefb02227e449e57cf4d3a3ce05378683";
+    const UNENCRYPTED_KEY: &str = "this is an unencrypted secret key; it was not used or kept";
     const CAP_MESSAGE: &str = "this key's scrypt cost (log_n 19) is above the supported maximum of 18; re-encrypt it with a lower log_n";
 
     fn over_cap() -> Vec<u8> {
@@ -253,6 +262,24 @@ mod tests {
     fn decrypt_payload_malformed() {
         let r = decrypt_payload(&[2, 16, 0], "nostr");
         assert!(matches!(r, Err(NostrAuthError::InvalidNcryptsec(_))));
+    }
+
+    #[test]
+    fn parse_ncryptsec_names_unencrypted_key() {
+        let nsec = Keys::new(SecretKey::from_hex(SECRET_KEY_HEX).unwrap())
+            .secret_key()
+            .to_bech32()
+            .unwrap();
+        for pasted in [
+            nsec.as_str(),
+            SECRET_KEY_HEX,
+            &format!(" {SECRET_KEY_HEX}\n"),
+        ] {
+            let Err(NostrAuthError::InvalidNcryptsec(message)) = parse_ncryptsec(pasted) else {
+                unreachable!("accepted or mistyped");
+            };
+            assert_eq!(message, UNENCRYPTED_KEY);
+        }
     }
 
     #[test]
