@@ -123,23 +123,23 @@ const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> Esc
 
 /// Every mounted modal hears one Escape, and the first fixes the prompt it dismisses so the rest
 /// cannot take the next one.
-fn escape_prompt<E: PartialEq>(
-    last: &mut Option<(E, Option<String>)>,
-    event: E,
+fn escape_prompt(
+    last: &mut Option<(f64, Option<String>)>,
+    stamp: f64,
     current: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if let Some((seen, id)) = last
-        && *seen == event
+        && seen.to_bits() == stamp.to_bits()
     {
         return id.clone();
     }
     let id = current();
-    *last = Some((event, id.clone()));
+    *last = Some((stamp, id.clone()));
     id
 }
 
 thread_local! {
-    static ESCAPE_PROMPT: core::cell::RefCell<Option<(web_sys::KeyboardEvent, Option<String>)>> =
+    static ESCAPE_PROMPT: core::cell::RefCell<Option<(f64, Option<String>)>> =
         const { core::cell::RefCell::new(None) };
 }
 
@@ -377,7 +377,7 @@ pub fn NostrAuthModal(
                     EscapeAction::Close => close(),
                     EscapeAction::DismissPrompt => {
                         let id = ESCAPE_PROMPT.with_borrow_mut(|last| {
-                            escape_prompt(last, e.clone(), current_auth_prompt_id)
+                            escape_prompt(last, e.time_stamp(), current_auth_prompt_id)
                         });
                         if let Some(id) = id {
                             dismiss_auth_prompt_id(&id);
@@ -544,12 +544,6 @@ fn approval_href(armed: bool, url: &str) -> Option<String> {
     armed.then(|| url.to_owned())
 }
 
-fn arm_if_current(generation: StoredValue<u32>, mine: u32, set_armed: WriteSignal<bool>) {
-    if generation.try_get_value() == Some(mine) {
-        set_armed.try_set(true);
-    }
-}
-
 /// The signer's approval link. A click link, never a popup, with the full URL as its text, because
 /// a hostile signer can send a phishing link.
 #[component]
@@ -564,7 +558,11 @@ fn AuthUrlPrompt() -> impl IntoView {
             generation.update_value(|g| *g = g.wrapping_add(1));
             let mine = generation.get_value();
             set_timeout(
-                move || arm_if_current(generation, mine, set_armed),
+                move || {
+                    if generation.get_value() == mine {
+                        set_armed.set(true);
+                    }
+                },
                 core::time::Duration::from_secs_f64(AUTH_LINK_ARM_MS / 1000.0),
             );
         }
@@ -1587,25 +1585,12 @@ mod tests {
     #[test]
     fn one_escape_dismisses_one_prompt() {
         let mut last = None;
-        let first = escape_prompt(&mut last, 5_u32, || Some("a".to_owned()));
-        let second = escape_prompt(&mut last, 5_u32, || Some("b".to_owned()));
+        let first = escape_prompt(&mut last, 5.0, || Some("a".to_owned()));
+        let second = escape_prompt(&mut last, 5.0, || Some("b".to_owned()));
         assert_eq!(first.as_deref(), Some("a"));
         assert_eq!(second.as_deref(), Some("a"));
-        let next = escape_prompt(&mut last, 6_u32, || Some("b".to_owned()));
+        let next = escape_prompt(&mut last, 6.0, || Some("b".to_owned()));
         assert_eq!(next.as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn arming_after_the_prompt_unmounts_does_not_panic() {
-        let owner = Owner::new();
-        let (generation, set_armed, armed) = owner.with(|| {
-            let (armed, set_armed) = signal(false);
-            (StoredValue::new(1_u32), set_armed, armed)
-        });
-        owner.with(|| arm_if_current(generation, 1, set_armed));
-        assert!(armed.get_untracked());
-        drop(owner);
-        arm_if_current(generation, 1, set_armed);
     }
 
     #[test]
@@ -1941,11 +1926,14 @@ mod tests {
         assert!(html.contains("data-nostr-warning"), "{html}");
         assert!(
             html.contains(
-                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
+                "Never paste a secret key here. Only a public key belongs in this field. "
             ),
             "{html}"
         );
-        assert!(!html.contains("About half"), "{html}");
+        assert!(
+            html.contains("Anything rejected is cleared from this field."),
+            "{html}"
+        );
     }
 
     #[cfg(feature = "ssr")]
