@@ -164,6 +164,7 @@ mod wasm_tests {
         );
         assert_eq!(js_err_msg(&JsValue::UNDEFINED), js_err_msg(&plain));
     }
+
     #[wasm_bindgen_test]
     async fn rpc_promise_settles_through_its_functions() {
         let (ok, resolve, _) = make_rpc_promise();

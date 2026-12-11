@@ -228,7 +228,7 @@ pub fn dismiss_auth_prompt() {
     imp::dismiss_auth_prompt();
 }
 
-/// The id of the approval link on show, read without tracking.
+/// Read without tracking.
 #[cfg_attr(
     feature = "ssr",
     expect(clippy::missing_const_for_fn, reason = "only the server stub is const")

@@ -539,6 +539,7 @@ mod imp {
             assert_eq!(reply_timeout_secs(16), REPLY_BASE_SECS);
             assert_eq!(reply_timeout_secs(18), 4 * REPLY_BASE_SECS);
         }
+
         #[test]
         fn no_url_is_silent() {
             assert!(!FallbackCause::NoUrl.warns());
