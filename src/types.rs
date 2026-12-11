@@ -366,15 +366,15 @@ pub enum LoginMethod {
 }
 
 impl LoginMethod {
-    /// Returns the default login methods in display order. `RawNsec` is never included: list it in
-    /// `allowed_methods` yourself.
+    /// Returns the default login methods in the order the modal shows them (on Apple platforms
+    /// Passkey comes first). `RawNsec` is never included: list it in `allowed_methods` yourself.
     pub fn all() -> Vec<Self> {
         vec![
             Self::Extension,
             Self::Bunker,
             Self::Passkey,
-            Self::ReadOnly,
             Self::Ncryptsec,
+            Self::ReadOnly,
         ]
     }
 
@@ -418,9 +418,9 @@ pub struct NostrAuthConfig {
     pub close_on_backdrop_click: bool,
     /// Close modal on Escape key (default: `true`)
     pub close_on_escape: bool,
-    /// Which login methods to show, in order (default: [`LoginMethod::all()`], which never
-    /// includes `RawNsec`). A stored session whose method is not listed is kept but not restored:
-    /// `restore_error` is [`NostrAuthError::RestoreMethodNotAllowed`].
+    /// Which login methods to show; the modal fixes their order (default:
+    /// [`LoginMethod::all()`], which never includes `RawNsec`). A stored session whose method is not
+    /// listed is kept but not restored: `restore_error` is [`NostrAuthError::RestoreMethodNotAllowed`].
     pub allowed_methods: Vec<LoginMethod>,
     /// NIP-46 timeout in seconds (default: `30`), applied per relay and per step: each socket open
     /// and each request gets the full value. A request whose signer sends an approval link waits

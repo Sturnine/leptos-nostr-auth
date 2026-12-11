@@ -186,7 +186,7 @@ The defaults suit most apps.
 |---|---|---|
 | `persist_session` | `true` | With `false` nothing is saved or restored, and other tabs are ignored. `logout` still deletes a saved session |
 | `storage_key` | `"leptos_nostr_auth_session"` | localStorage key |
-| `allowed_methods` | `LoginMethod::all()` | Methods shown, in order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
+| `allowed_methods` | `LoginMethod::all()` | Methods shown; the modal fixes their order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
 | `close_on_backdrop_click`, `close_on_escape` | `true` | |
 | `bunker_timeout_secs` | `30` | Per relay and per step, not per call |
 | `rp_id` | `None`: the page's hostname, or `localhost` | Leave it unset. See [Passkeys](#passkeys) |
