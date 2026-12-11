@@ -141,6 +141,8 @@ fn PostButton() -> impl IntoView {
 - Errors are `NostrAuthError`. Match the variant, not the text. Through `finalize_async` the
   original error is the source of `nostr::error::Error`. With `core::error::Error` in scope:
   `err.source().and_then(|s| s.downcast_ref::<NostrAuthError>())`.
+- `BunkerRelayRefused { reason }` has a fixed message. `reason` is the relay's own text, untrusted:
+  show it only as labelled detail.
 - `BunkerSessionClosed` means logout or a new login ended that session. Retrying cannot succeed,
   so read the current one from `auth` again rather than keeping a session across logins.
 
