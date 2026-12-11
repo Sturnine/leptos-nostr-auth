@@ -1666,6 +1666,34 @@ mod tests {
 
     #[cfg(feature = "ssr")]
     #[test]
+    fn all_lists_methods_in_the_order_the_modal_shows_them() {
+        let owner = Owner::new();
+        let mut reversed = LoginMethod::all();
+        reversed.reverse();
+        let html = owner.with(|| {
+            let (platform, _) = signal(Platform {
+                os: Os::Other,
+                has_nostr_extension: true,
+                supports_webauthn: true,
+            });
+            let (_, set_step) = signal(ModalStep::MethodSelect);
+            let config = NostrAuthConfig {
+                allowed_methods: reversed,
+                ..NostrAuthConfig::default()
+            };
+            view! { <StepMethodSelect platform=platform config=config set_step=set_step locked=Signal::stored(None) /> }
+                .to_html()
+        });
+        let positions: Vec<_> = LoginMethod::all()
+            .into_iter()
+            .map(|m| html.find(&format!("Login with {}", m.name())))
+            .collect();
+        assert!(positions.iter().all(Option::is_some), "{positions:?}");
+        assert!(positions.is_sorted(), "{positions:?}");
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
     fn method_list_divider_html() {
         use LoginMethod::{Bunker, ReadOnly};
         assert!(!method_list_html(Os::Other, vec![Bunker]).contains("data-nostr-divider"));
