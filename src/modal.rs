@@ -544,6 +544,12 @@ fn approval_href(armed: bool, url: &str) -> Option<String> {
     armed.then(|| url.to_owned())
 }
 
+fn arm_if_current(generation: StoredValue<u32>, mine: u32, set_armed: WriteSignal<bool>) {
+    if generation.try_get_value() == Some(mine) {
+        set_armed.try_set(true);
+    }
+}
+
 /// The signer's approval link. A click link, never a popup, with the full URL as its text, because
 /// a hostile signer can send a phishing link.
 #[component]
@@ -558,11 +564,7 @@ fn AuthUrlPrompt() -> impl IntoView {
             generation.update_value(|g| *g = g.wrapping_add(1));
             let mine = generation.get_value();
             set_timeout(
-                move || {
-                    if generation.get_value() == mine {
-                        set_armed.set(true);
-                    }
-                },
+                move || arm_if_current(generation, mine, set_armed),
                 core::time::Duration::from_secs_f64(AUTH_LINK_ARM_MS / 1000.0),
             );
         }
@@ -1591,6 +1593,19 @@ mod tests {
         assert_eq!(second.as_deref(), Some("a"));
         let next = escape_prompt(&mut last, 6.0, || Some("b".to_owned()));
         assert_eq!(next.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn arming_after_the_prompt_unmounts_does_not_panic() {
+        let owner = Owner::new();
+        let (generation, set_armed, armed) = owner.with(|| {
+            let (armed, set_armed) = signal(false);
+            (StoredValue::new(1_u32), set_armed, armed)
+        });
+        owner.with(|| arm_if_current(generation, 1, set_armed));
+        assert!(armed.get_untracked());
+        drop(owner);
+        arm_if_current(generation, 1, set_armed);
     }
 
     #[test]
