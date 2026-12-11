@@ -185,7 +185,7 @@ mod imp {
             };
             let created = async {
                 match prf_outcome(&credential)? {
-                    PrfOutcome::Output(_) => derive_from_credential(&credential),
+                    PrfOutcome::Output(prf_bytes) => session_from_prf(&credential, &prf_bytes),
                     PrfOutcome::EnabledWithoutOutput => {
                         let raw_id = credential_id_of(&credential)?;
                         follow_up_get(&rp_id, &raw_id).await
@@ -391,7 +391,7 @@ mod imp {
             NostrAuthError::PasskeyFailed(format!("no PRF first output: {}", js_err_msg(&e)))
         })?;
 
-        let Some(bytes) = buffer_bytes(&first) else {
+        let Some(bytes) = take_secret_bytes(&first) else {
             let enabled =
                 Reflect::get(&prf, &"enabled".into()).is_ok_and(|v| v.as_bool() == Some(true));
             return Ok(if enabled {
@@ -400,12 +400,12 @@ mod imp {
                 PrfOutcome::Unavailable
             });
         };
-        Ok(PrfOutcome::Output(Zeroizing::new(bytes)))
+        Ok(PrfOutcome::Output(bytes))
     }
 
     /// Tags, not `instanceof`, which fails for buffers from another realm. The tag check gates
     /// `new Uint8Array(value)`, which coerces anything else (a number `n` becomes `n` zero bytes).
-    fn buffer_bytes(value: &JsValue) -> Option<Vec<u8>> {
+    fn byte_window(value: &JsValue) -> Option<Uint8Array> {
         let to_string: js_sys::Function = Reflect::get(
             &Object::get_prototype_of(&Object::new()),
             &"toString".into(),
@@ -419,7 +419,30 @@ mod imp {
                 tag.as_str(),
                 "[object Uint8Array]" | "[object Int8Array]" | "[object Uint8ClampedArray]"
             );
-        (tag == "[object ArrayBuffer]" || byte_view).then(|| Uint8Array::new(value).to_vec())
+        if tag == "[object ArrayBuffer]" {
+            Some(Uint8Array::new(value))
+        } else if byte_view {
+            let view: &Uint8Array = value.unchecked_ref();
+            Some(Uint8Array::new_with_byte_offset_and_length(
+                &view.buffer(),
+                view.byte_offset(),
+                view.byte_length(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn buffer_bytes(value: &JsValue) -> Option<Vec<u8>> {
+        byte_window(value).map(|window| window.to_vec())
+    }
+
+    /// Zeroes the browser's own copy, which may be what `getClientExtensionResults` returns again.
+    fn take_secret_bytes(value: &JsValue) -> Option<Zeroizing<Vec<u8>>> {
+        let window = byte_window(value)?;
+        let bytes = Zeroizing::new(window.to_vec());
+        window.fill(0, 0, window.length());
+        Some(bytes)
     }
 
     fn credential_id_of(credential: &JsValue) -> Result<Vec<u8>, NostrAuthError> {
@@ -431,13 +454,18 @@ mod imp {
     }
 
     fn derive_from_credential(credential: &JsValue) -> Result<PasskeySession, NostrAuthError> {
-        let credential_id = credential_id_of(credential)?;
-
         let PrfOutcome::Output(prf_bytes) = prf_outcome(credential)? else {
             return Err(NostrAuthError::PasskeyNotSupported);
         };
+        session_from_prf(credential, &prf_bytes)
+    }
 
-        let keys = keys_from_prf_output(&prf_bytes)?;
+    fn session_from_prf(
+        credential: &JsValue,
+        prf_bytes: &[u8],
+    ) -> Result<PasskeySession, NostrAuthError> {
+        let credential_id = credential_id_of(credential)?;
+        let keys = keys_from_prf_output(prf_bytes)?;
         let public_key = keys.public_key();
 
         Ok(PasskeySession {
@@ -546,6 +574,52 @@ mod imp {
                 )));
                 assert!(session.is_err(), "{first} became a key");
             }
+        }
+
+        fn one_shot_credential(first: &str) -> JsValue {
+            js_sys::eval(&format!(
+                "(() => {{ const first = {first}; const cred = {{ reads: 0, first, \
+                 rawId: new Uint8Array([251, 255, 191]).buffer, \
+                 getClientExtensionResults() {{ cred.reads += 1; return {{ prf: {{ results: {{ first }} }} }}; }} }}; return cred; }})()"
+            ))
+            .unwrap()
+        }
+
+        fn view_is_zero(credential: &JsValue) -> bool {
+            let first = Reflect::get(credential, &"first".into()).unwrap();
+            Uint8Array::new(&first).to_vec().iter().all(|b| *b == 0)
+        }
+
+        #[wasm_bindgen_test]
+        fn prf_output_is_wiped_from_the_browser_buffer_after_the_copy() {
+            for first in [
+                "Uint8Array.from({ length: 32 }, (_, i) => i + 1).buffer",
+                "Uint8Array.from({ length: 32 }, (_, i) => i + 1)",
+                "new Uint8Array(Uint8Array.from({ length: 40 }, (_, i) => i + 1).buffer, 4, 32)",
+            ] {
+                let fake = one_shot_credential(first);
+                let PrfOutcome::Output(bytes) = prf_outcome(&fake).unwrap() else {
+                    unreachable!("{first} gave no output");
+                };
+                assert_eq!(bytes.len(), 32, "{first}");
+                assert!(bytes.iter().any(|b| *b != 0), "{first}");
+                assert!(view_is_zero(&fake), "{first} was not wiped");
+            }
+        }
+
+        #[wasm_bindgen_test]
+        async fn create_reads_the_extension_results_once() {
+            let fake = one_shot_credential("Uint8Array.from({ length: 32 }, (_, i) => i).buffer");
+            let pending = Pending {
+                credential: JsFuture::from(js_sys::Promise::resolve(&fake)),
+                create_rp_id: Some("example.com".into()),
+                _abort: AbortOnDrop(web_sys::AbortController::new().unwrap()),
+            };
+            let session = pending.finish().await.unwrap();
+            let expected = derive_from_credential(&credential(OUTPUT_0_TO_31)).unwrap();
+            assert_eq!(session.public_key, expected.public_key);
+            let reads = Reflect::get(&fake, &"reads".into()).unwrap().as_f64();
+            assert_eq!(reads, Some(1.0));
         }
 
         #[wasm_bindgen_test]
