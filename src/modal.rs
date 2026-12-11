@@ -121,6 +121,11 @@ const fn escape_action(open: bool, prompt_showing: bool) -> EscapeAction {
     }
 }
 
+/// A press that began on the panel and ended on the backdrop clicks their common ancestor, the backdrop.
+const fn backdrop_closes(pressed_on_backdrop: bool, clicked_on_backdrop: bool) -> bool {
+    pressed_on_backdrop && clicked_on_backdrop
+}
+
 fn has_more_options(methods: &[LoginMethod]) -> bool {
     methods.iter().any(|method| match method {
         LoginMethod::ReadOnly | LoginMethod::Ncryptsec => true,
@@ -324,6 +329,16 @@ pub fn NostrAuthModal(
         );
     }
 
+    let pressed_on_backdrop = StoredValue::new(false);
+    let backdrop_press = move |e: leptos::ev::PointerEvent| {
+        pressed_on_backdrop.set_value(e.target() == e.current_target());
+    };
+    let backdrop_click = move |e: leptos::ev::MouseEvent| {
+        let pressed = pressed_on_backdrop.get_value();
+        pressed_on_backdrop.set_value(false);
+        backdrop_closes(pressed, e.target() == e.current_target())
+    };
+
     let _ = use_event_listener(use_window(), leptos::ev::keydown, {
         move |e| {
             if e.key() == "Escape" && config.get_value().close_on_escape {
@@ -341,11 +356,10 @@ pub fn NostrAuthModal(
             <Show when=move || open.get()>
                 <div
                     data-nostr-backdrop=""
-                    on:click={
-                        move |_| {
-                            if config.get_value().close_on_backdrop_click {
-                                close();
-                            }
+                    on:pointerdown=backdrop_press
+                    on:click=move |e| {
+                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
+                            close();
                         }
                     }
                 >
@@ -451,8 +465,9 @@ pub fn NostrAuthModal(
             <Show when=move || !open.get() && current_auth_url().is_some()>
                 <div
                     data-nostr-backdrop=""
-                    on:click=move |_| {
-                        if config.get_value().close_on_backdrop_click {
+                    on:pointerdown=backdrop_press
+                    on:click=move |e| {
+                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
                             dismiss_auth_prompt();
                         }
                     }
@@ -1490,6 +1505,13 @@ mod tests {
         assert_eq!(escape_action(true, true), EscapeAction::Close);
         assert_eq!(escape_action(false, true), EscapeAction::DismissPrompt);
         assert_eq!(escape_action(false, false), EscapeAction::Nothing);
+    }
+
+    #[test]
+    fn backdrop_closes_only_when_the_press_started_there() {
+        assert!(backdrop_closes(true, true));
+        assert!(!backdrop_closes(false, true));
+        assert!(!backdrop_closes(true, false));
     }
 
     #[test]
