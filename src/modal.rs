@@ -123,23 +123,23 @@ const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> Esc
 
 /// Every mounted modal hears one Escape, and the first fixes the prompt it dismisses so the rest
 /// cannot take the next one.
-fn escape_prompt(
-    last: &mut Option<(f64, Option<String>)>,
-    stamp: f64,
+fn escape_prompt<E: PartialEq>(
+    last: &mut Option<(E, Option<String>)>,
+    event: E,
     current: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if let Some((seen, id)) = last
-        && seen.to_bits() == stamp.to_bits()
+        && *seen == event
     {
         return id.clone();
     }
     let id = current();
-    *last = Some((stamp, id.clone()));
+    *last = Some((event, id.clone()));
     id
 }
 
 thread_local! {
-    static ESCAPE_PROMPT: core::cell::RefCell<Option<(f64, Option<String>)>> =
+    static ESCAPE_PROMPT: core::cell::RefCell<Option<(web_sys::KeyboardEvent, Option<String>)>> =
         const { core::cell::RefCell::new(None) };
 }
 
@@ -377,7 +377,7 @@ pub fn NostrAuthModal(
                     EscapeAction::Close => close(),
                     EscapeAction::DismissPrompt => {
                         let id = ESCAPE_PROMPT.with_borrow_mut(|last| {
-                            escape_prompt(last, e.time_stamp(), current_auth_prompt_id)
+                            escape_prompt(last, e.clone(), current_auth_prompt_id)
                         });
                         if let Some(id) = id {
                             dismiss_auth_prompt_id(&id);
@@ -1587,11 +1587,11 @@ mod tests {
     #[test]
     fn one_escape_dismisses_one_prompt() {
         let mut last = None;
-        let first = escape_prompt(&mut last, 5.0, || Some("a".to_owned()));
-        let second = escape_prompt(&mut last, 5.0, || Some("b".to_owned()));
+        let first = escape_prompt(&mut last, 5_u32, || Some("a".to_owned()));
+        let second = escape_prompt(&mut last, 5_u32, || Some("b".to_owned()));
         assert_eq!(first.as_deref(), Some("a"));
         assert_eq!(second.as_deref(), Some("a"));
-        let next = escape_prompt(&mut last, 6.0, || Some("b".to_owned()));
+        let next = escape_prompt(&mut last, 6_u32, || Some("b".to_owned()));
         assert_eq!(next.as_deref(), Some("b"));
     }
 
