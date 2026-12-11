@@ -141,6 +141,8 @@ fn PostButton() -> impl IntoView {
 - Errors are `NostrAuthError`. Match the variant, not the text. Through `finalize_async` the
   original error is the source of `nostr::error::Error`. With `core::error::Error` in scope:
   `err.source().and_then(|s| s.downcast_ref::<NostrAuthError>())`.
+- `BunkerRelayRefused { reason }` has a fixed message. `reason` is the relay's own text, untrusted:
+  show it only as labelled detail.
 - `BunkerSessionClosed` means logout or a new login ended that session. Retrying cannot succeed,
   so read the current one from `auth` again rather than keeping a session across logins.
 
@@ -186,12 +188,13 @@ The defaults suit most apps.
 |---|---|---|
 | `persist_session` | `true` | With `false` nothing is saved or restored, and other tabs are ignored. `logout` still deletes a saved session |
 | `storage_key` | `"leptos_nostr_auth_session"` | localStorage key |
-| `allowed_methods` | `LoginMethod::all()` | Methods shown, in order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
+| `allowed_methods` | `LoginMethod::all()` | Methods shown; the modal fixes their order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
 | `close_on_backdrop_click`, `close_on_escape` | `true` | |
 | `bunker_timeout_secs` | `30` | Per relay and per step, not per call |
 | `rp_id` | `None`: the page's hostname, or `localhost` | Leave it unset. See [Passkeys](#passkeys) |
 | `rp_name` | `"Nostr App"` | Shown in the passkey prompt |
 | `ncryptsec_worker_url` | `None` | Worker script for `ncryptsec` decryption. See [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread) |
+| `bunker_perms` | `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"` | NIP-46 permissions asked of the signer when pairing. Drop the two `nip44_*` entries if you never call NIP-44, so a stolen pairing key cannot decrypt. `BunkerSession::connect_with_perms` takes the same list |
 
 `NostrAuthModal` also works without the provider. You own `open`, and it returns to its method
 list after a login:
@@ -243,14 +246,20 @@ platform, security key or another device.
 
 ## Bunkers (NIP-46)
 
-- A `bunker://` URI may list up to five relays, which must be `wss://` (`ws://` only on
-  localhost). A URI's one-time secret may be spent after a failed or cancelled try, so a retry can
-  need a new URI.
+- A `bunker://` URI may list up to five relays, which must be `wss://`. `ws://` is accepted only on
+  localhost, and for a `.onion` or `.i2p` relay when the page itself is served from the same
+  overlay (a saved one is refused again on a clearnet origin). A URI's one-time secret may be spent
+  after a failed or cancelled try, so a retry can need a new URI.
 - A signer that asks for approval with an `auth_url` gets a link in the modal (never a popup). It
   shows even while the modal is closed. Mount exactly one modal (the provider already has one):
   each mounted modal shows the same link. With none mounted the request fails at its timeout with
   `BunkerAuthRequired`. With a link, a request
   waits an extra 300 s. The longest call bounds are on `bunker_timeout_secs` on docs.rs.
+- A bunker request over 65,535 bytes, or one whose answer would be (a `sign_event` within 1 KiB of
+  that), fails at once and is not sent, and so does a `nip44_encrypt` or `nip44_decrypt` of a
+  message over 40,960 bytes: longer NIP-44 messages need its extended length prefix, which older
+  signers cannot read. A dismissed approval link ends its wait at the deadline with
+  `BunkerAuthRequired`.
 - The first NIP-44 call on a session that has not signed yet first asks the signer to sign an
   unpublished check event. Some signers ask the user to approve it.
 - A saved bunker session keeps its pairing key (not the Nostr key) in localStorage, in clear. It
@@ -404,7 +413,8 @@ What is saved per method, besides the public key:
   again until the page reloads (a key that does not match its ncryptsec only shows when the unlock
   decrypts it, so a reload offers it once more). A login or a logout removes it.
 - **Never hide the login button behind `is_restoring`.** With a relay down a restore can take
-  minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`. A login or logout
+  minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`, or with
+  `ExtensionNotFound` if `window.nostr` never appears. A login or logout
   ends it at once. It is false on the first hydrated render.
 - An extension that asks permission on every call prompts on every load until the user forgets
   the session.
@@ -536,6 +546,21 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 | [`basic-csr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/basic-csr) | CSR with Trunk, signing | `cd examples/basic-csr && trunk serve` |
 | [`with-axum-ssr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/with-axum-ssr) | SSR and hydration with cargo-leptos and Axum, a strict CSP | `cd examples/with-axum-ssr && cargo leptos serve` |
 
+## Upgrading from 0.3
+
+What breaks:
+
+- `NostrAuthConfig` gained `bunker_perms`, so struct literals that list every field need
+  `..Default::default()`. The default requests the same permissions as before.
+- A relay that refuses a bunker request is now `BunkerRelayRefused { reason }`, not
+  `BunkerConnectionFailed`. Match it, and treat `reason` as untrusted relay text.
+- Read-only sign-in refuses a 64-character hex key, which 0.3 accepted. Paste an `npub` or
+  `nprofile` (`HexPublicKey`).
+- `LoginMethod::all()` lists `Ncryptsec` before `ReadOnly`. The modal fixes the order it shows, so
+  `allowed_methods` only picks which methods appear.
+- A bunker request over the size limits now fails at once and is not sent (see
+  [Bunkers](#bunkers-nip-46)).
+
 ## Upgrading from 0.1
 
 The changes most apps hit:
@@ -550,7 +575,8 @@ The changes most apps hit:
 - Logout or a new login ends a bunker session for good, including clones you kept
   (`BunkerSessionClosed`).
 - Raw `nsec` paste also needs `LoginMethod::RawNsec` in `allowed_methods`.
-- Bunker `ws://` relays are refused except on localhost, and `ncryptsec` keys with `log_n` above 18
+- Bunker `ws://` relays are refused except on localhost and, on a `.onion` or `.i2p` page, relays of that
+  same overlay, and `ncryptsec` keys with `log_n` above 18
   are refused (`InvalidNcryptsec`): "this key's scrypt cost (log_n 19) is above the supported
   maximum of 18; re-encrypt it with a lower log_n".
 - `NostrAuthConfig` gained `ncryptsec_worker_url`, so struct literals that list every field need

@@ -61,6 +61,7 @@ mod imp {
     const VERSION: u32 = 1;
     const READY: &str = "leptos-nostr-auth/ncryptsec-worker";
     const READY_TIMEOUT_SECS: u32 = 10;
+    const REPLY_BASE_SECS: u32 = 60;
     const KEY_LEN: u32 = 32;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +105,6 @@ mod imp {
     }
 
     impl FallbackCause {
-        /// Apps without a worker fall back silently.
         const fn warns(self) -> bool {
             !matches!(self, Self::NoUrl)
         }
@@ -243,7 +243,7 @@ mod imp {
                     deliver(&inbox, WorkerEvent::Error);
                 })
             };
-            // A reply that cannot be deserialized fires only this event, and the reply wait has no timer.
+            // A reply that cannot be deserialized fires only `messageerror`.
             let on_message_error = {
                 let inbox = Rc::clone(&inbox);
                 Closure::<dyn FnMut(MessageEvent)>::new(move |_| {
@@ -265,19 +265,15 @@ mod imp {
         }
 
         /// `None` means the timer fired.
-        async fn next(&self, timeout: Option<u32>) -> Option<WorkerEvent> {
-            // Safe because the ready-phase future runs on through the post and into `next(None)`
+        async fn next(&self, timeout_secs: u32) -> Option<WorkerEvent> {
+            // Safe because the ready-phase future runs on through the post and into the reply wait
             // within one microtask checkpoint, so no worker event can slip in between.
             self.inbox.borrow_mut().event = None;
             let (woken, resolve, _) = make_rpc_promise();
             self.inbox.borrow_mut().wake = Some(resolve);
-            if let Some(secs) = timeout {
-                let timer = RpcTimer::start(secs);
-                let race = Promise::race(&Array::of2(&woken, timer.fired()));
-                let _ = JsFuture::from(race).await;
-            } else {
-                let _ = JsFuture::from(woken).await;
-            }
+            let timer = RpcTimer::start(timeout_secs);
+            let race = Promise::race(&Array::of2(&woken, timer.fired()));
+            let _ = JsFuture::from(race).await;
             self.inbox.borrow_mut().event.take()
         }
     }
@@ -290,8 +286,8 @@ mod imp {
             self.worker.terminate();
             let wake = self.inbox.borrow_mut().wake.take();
             if let Some(wake) = wake {
-                // `JsFuture` frees its callbacks only when its promise settles, and the reply wait
-                // has no timer to settle it, so a cancelled future would leak them.
+                // `JsFuture` frees its callbacks only when its promise settles, so a cancelled
+                // future would leak them if this did not settle it.
                 let _ = wake.call0(&JsValue::UNDEFINED);
             }
         }
@@ -315,28 +311,49 @@ mod imp {
     /// slower than the timer also starts scrypt before the paint.
     async fn yield_for_paint() {
         // rAF never fires in a hidden tab, so a backgrounded login would otherwise stall until refocus.
-        const PAINT_WAIT_MS: i32 = 200;
+        const PAINT_WAIT_MS: u32 = 200;
         let Some(window) = web_sys::window() else {
             return;
         };
-        let promise = js_sys::Promise::new(&mut |resolve, _| {
-            let second_frame = {
-                let resolve = resolve.clone();
-                Closure::once_into_js(move || {
-                    let _ = resolve.call0(&JsValue::UNDEFINED);
-                })
-            };
-            let first_frame = {
-                let window = window.clone();
-                Closure::once_into_js(move || {
-                    let _ = window.request_animation_frame(second_frame.unchecked_ref());
-                })
-            };
-            let _ = window.request_animation_frame(first_frame.unchecked_ref());
-            let _ = window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, PAINT_WAIT_MS);
+        let (promise, resolve, _) = make_rpc_promise();
+        let second_frame = Closure::once(move || {
+            let _ = resolve.call0(&JsValue::UNDEFINED);
         });
-        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        let frame = Rc::new(Cell::new(None));
+        let _cancel = CancelFrame {
+            window: window.clone(),
+            frame: Rc::clone(&frame),
+        };
+        let first_frame = {
+            let window = window.clone();
+            let frame = Rc::clone(&frame);
+            let second = second_frame
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
+            Closure::once(move || frame.set(window.request_animation_frame(&second).ok()))
+        };
+        frame.set(
+            window
+                .request_animation_frame(first_frame.as_ref().unchecked_ref())
+                .ok(),
+        );
+        let timer = RpcTimer::start_ms(PAINT_WAIT_MS);
+        let _ = JsFuture::from(Promise::race(&Array::of2(&promise, timer.fired()))).await;
+    }
+
+    /// A frame callback left pending after its closure drops would throw when it fires.
+    struct CancelFrame {
+        window: web_sys::Window,
+        frame: Rc<Cell<Option<i32>>>,
+    }
+
+    impl Drop for CancelFrame {
+        fn drop(&mut self) {
+            if let Some(id) = self.frame.take() {
+                let _ = self.window.cancel_animation_frame(id);
+            }
+        }
     }
 
     async fn fallback(
@@ -366,12 +383,11 @@ mod imp {
         let Some(url) = worker_url else {
             return fallback(FallbackCause::NoUrl, ncryptsec, password).await;
         };
-        // Before `RpcTimer::start`, which unwraps `window`: under Node `new Worker` throws.
         let Some(worker) = spawn(url) else {
             return fallback(FallbackCause::ConstructorThrew, ncryptsec, password).await;
         };
         let guard = WorkerGuard::new(worker);
-        let ready = match guard.next(Some(READY_TIMEOUT_SECS)).await {
+        let ready = match guard.next(READY_TIMEOUT_SECS).await {
             None => Err(FallbackCause::ReadyTimeout),
             Some(WorkerEvent::Error) => Err(FallbackCause::LoadError),
             Some(WorkerEvent::Message(data)) => read_ready(&data),
@@ -393,11 +409,23 @@ mod imp {
             return Err(NostrAuthError::NcryptsecDecryptAborted);
         }
 
-        let secret_key = match guard.next(None).await {
-            Some(WorkerEvent::Message(data)) => read_reply(&data)?,
-            _ => return Err(NostrAuthError::NcryptsecDecryptAborted),
-        };
+        let secret_key = await_reply(&guard, reply_timeout_secs(encrypted.log_n())).await?;
         Ok(RawKeySession::from_secret_key(secret_key))
+    }
+
+    /// Scrypt on a slow device scales with `log_n`; this only has to end a worker that died without an `error` event.
+    fn reply_timeout_secs(log_n: u8) -> u32 {
+        REPLY_BASE_SECS.saturating_mul(1 << log_n.saturating_sub(16).min(16))
+    }
+
+    async fn await_reply(
+        guard: &WorkerGuard,
+        timeout_secs: u32,
+    ) -> Result<SecretKey, NostrAuthError> {
+        match guard.next(timeout_secs).await {
+            Some(WorkerEvent::Message(data)) => read_reply(&data),
+            _ => Err(NostrAuthError::NcryptsecDecryptAborted),
+        }
     }
 
     pub(super) fn run_worker() {
@@ -506,6 +534,13 @@ mod imp {
         }
 
         #[test]
+        fn reply_timeout_doubles_per_log_n_above_16() {
+            assert_eq!(reply_timeout_secs(10), REPLY_BASE_SECS);
+            assert_eq!(reply_timeout_secs(16), REPLY_BASE_SECS);
+            assert_eq!(reply_timeout_secs(18), 4 * REPLY_BASE_SECS);
+        }
+
+        #[test]
         fn no_url_is_silent() {
             assert!(!FallbackCause::NoUrl.warns());
             for cause in [
@@ -537,6 +572,38 @@ mod imp {
 
         fn eval(code: &str) -> JsValue {
             js_sys::eval(code).unwrap()
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_silent_worker_aborts_after_the_reply_timeout() {
+            use futures::future::{Either, select};
+            crate::signers::test_ws::install();
+            let worker: Worker = eval("({ terminate() {} })").unchecked_into();
+            let guard = WorkerGuard::new(worker);
+            let wait = Box::pin(await_reply(&guard, 1));
+            let cap = Box::pin(crate::signers::test_ws::tick(2500));
+            let outcome = match select(wait, cap).await {
+                Either::Left((outcome, _)) => Some(outcome),
+                Either::Right(_) => None,
+            };
+            assert!(
+                matches!(outcome, Some(Err(NostrAuthError::NcryptsecDecryptAborted))),
+                "the reply wait is unbounded or wrong: {outcome:?}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn paint_wait_cancels_the_frame_when_the_timer_wins() {
+            eval(
+                "globalThis.window = globalThis; \
+                 globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
+                 globalThis.__raf = []; globalThis.__cancelled = []; \
+                 globalThis.requestAnimationFrame = (cb) => globalThis.__raf.push(cb); \
+                 globalThis.cancelAnimationFrame = (id) => globalThis.__cancelled.push(id);",
+            );
+            yield_for_paint().await;
+            let cancelled = eval("globalThis.__cancelled.join()");
+            assert_eq!(cancelled.as_string().unwrap(), "1");
         }
 
         #[wasm_bindgen_test]

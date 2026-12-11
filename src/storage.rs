@@ -186,7 +186,6 @@ pub fn awaited_session(session: &PersistedSession) -> Result<LockedSession, Nost
     })
 }
 
-/// A passkey restore whose `get` has already started.
 pub struct PendingRestore {
     pending: PendingPasskey,
     stored_pk: PublicKey,
@@ -216,11 +215,10 @@ pub fn begin_passkey_restore(
 /// its prompt. Public docs and the README quote it as "30 s".
 pub const EXTENSION_RESTORE_TIMEOUT_MS: u32 = 30_000;
 
-/// Restore a stored session. A passkey fails closed, never prompting, and an ncryptsec never
-/// decrypts; see
-/// [`begin_passkey_restore`]. The extension's answer is bounded by
-/// [`EXTENSION_RESTORE_TIMEOUT_MS`]. A timeout is `ExtensionTimeout`, and the caller keeps the
-/// session as for any failure.
+/// A passkey fails closed, never prompting (see [`begin_passkey_restore`]), and an ncryptsec never
+/// decrypts. The extension's answer is bounded by [`EXTENSION_RESTORE_TIMEOUT_MS`]; a timeout is
+/// `ExtensionTimeout`, and the caller keeps the session as for any failure. An extension that has
+/// not injected `window.nostr` yet is waited for within that bound, then `ExtensionNotFound`.
 pub async fn restore_session(
     session: &PersistedSession,
     bunker_timeout_secs: u32,
@@ -276,6 +274,16 @@ async fn restore_session_within(
             public_key: stored_pk,
         })),
     }
+}
+
+/// Whether a finished restore signs the user in. A click that ends otherwise must show the modal.
+pub fn restore_lands(
+    stored: Option<&PersistedSession>,
+    result: &Result<AuthResult, NostrAuthError>,
+) -> bool {
+    result
+        .as_ref()
+        .is_ok_and(|restored| restore_is_current(stored, restored))
 }
 
 /// Another tab can store a different identity while a restore runs.
@@ -677,6 +685,24 @@ pub mod tests {
     }
 
     #[test]
+    fn dropped_restore_does_not_land() {
+        let read_only = || {
+            AuthResult::ReadOnly(ReadOnlyHandle {
+                public_key: PublicKey::from_hex(USER).unwrap(),
+            })
+        };
+        let stored = session(USER, PersistedMethod::ReadOnly);
+        let other = session(OTHER, PersistedMethod::ReadOnly);
+        assert!(restore_lands(Some(&stored), &Ok(read_only())));
+        assert!(!restore_lands(Some(&other), &Ok(read_only())));
+        assert!(!restore_lands(None, &Ok(read_only())));
+        assert!(!restore_lands(
+            Some(&stored),
+            &Err(NostrAuthError::ExtensionNotFound)
+        ));
+    }
+
+    #[test]
     fn persistable_login_overwrites() {
         let next = session(USER, PersistedMethod::ReadOnly);
         let cases = [
@@ -988,11 +1014,24 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
+    async fn extension_injected_after_mount_restores() {
+        crate::signers::test_ws::install();
+        js_sys::eval(&format!(
+            "delete globalThis.window.nostr; setTimeout(() => {{ globalThis.window.nostr = {{ getPublicKey: async () => '{USER}' }}; }}, 40);"
+        ))
+        .unwrap();
+        assert!(matches!(
+            restore_session_within(&extension_session(), 1, 2000).await,
+            Ok(AuthResult::Extension(_))
+        ));
+    }
+
+    #[wasm_bindgen_test]
     async fn extension_absent_is_not_found() {
         crate::signers::test_ws::install();
         js_sys::eval("delete globalThis.window;").unwrap();
         assert!(matches!(
-            restore_session(&extension_session(), 1).await,
+            restore_session_within(&extension_session(), 1, 150).await,
             Err(NostrAuthError::ExtensionNotFound)
         ));
     }

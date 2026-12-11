@@ -90,7 +90,11 @@ impl Platform {
 
             let supports_webauthn =
                 js_sys::Reflect::get(&window, &JsValue::from_str("PublicKeyCredential"))
-                    .is_ok_and(|v| !v.is_undefined() && !v.is_null());
+                    .is_ok_and(|v| !v.is_undefined() && !v.is_null())
+                    && !window
+                        .location()
+                        .hostname()
+                        .is_ok_and(|host| is_ip_literal(&host));
 
             Self {
                 os,
@@ -111,7 +115,16 @@ impl Platform {
     }
 }
 
-/// The RP ID every ceremony uses: a non-empty configured value, else a non-empty hostname.
+/// An IP address has no WebAuthn RP ID, and `location.hostname` brackets an IPv6 one.
+#[cfg(any(test, not(feature = "ssr")))]
+pub fn is_ip_literal(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<core::net::IpAddr>().is_ok()
+}
+
 pub fn pick_rp_id(configured: Option<&str>, hostname: Option<String>) -> String {
     configured
         .filter(|rp_id| !rp_id.is_empty())
@@ -179,7 +192,6 @@ pub async fn prf_capability() -> Option<bool> {
     None
 }
 
-/// Hide passkeys only when WebAuthn is absent or the browser says PRF is unavailable.
 pub fn passkey_option_visible(has_public_key_credential: bool, prf: Option<bool>) -> bool {
     has_public_key_credential && prf != Some(false)
 }
@@ -198,6 +210,18 @@ mod tests {
         assert_eq!(pick_rp_id(None, Some(String::new())), "localhost");
         assert_eq!(pick_rp_id(Some(""), Some(String::new())), "localhost");
         assert_eq!(pick_rp_id(None, None), "localhost");
+        assert_eq!(pick_rp_id(Some("rp"), Some("127.0.0.1".to_owned())), "rp");
+    }
+
+    #[test]
+    fn ip_literal_table() {
+        assert!(is_ip_literal("127.0.0.1"));
+        assert!(is_ip_literal("[::1]"));
+        assert!(is_ip_literal("[2001:db8::1]"));
+        assert!(!is_ip_literal("localhost"));
+        assert!(!is_ip_literal("example.com"));
+        assert!(!is_ip_literal("1.example.com"));
+        assert!(!is_ip_literal(""));
     }
 
     #[test]
