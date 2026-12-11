@@ -599,33 +599,67 @@ mod imp {
     const PROOF_KIND: u16 = 29_421;
     const PROOF_FAILED: &str = "the remote signer did not prove it holds this account's key";
 
+    /// One attempt shared by concurrent callers. `ready` is the fast path and is rechecked on every
+    /// pass, so a caller whose leader was cancelled leads itself or takes what another attempt
+    /// left, however many leaders in a row are cancelled. `adopt` reads the result a successful
+    /// leader left behind. A `wait_secs` bounds a follower's wait.
+    async fn single_flight<T, Fut>(
+        gate: &ConnectLock,
+        closed: &Cell<bool>,
+        wait_secs: Option<u32>,
+        ready: impl Fn() -> Option<T>,
+        adopt: impl Fn() -> Result<T, NostrAuthError>,
+        lead: impl Fn() -> Fut,
+    ) -> Result<T, NostrAuthError>
+    where
+        Fut: Future<Output = Result<T, NostrAuthError>>,
+    {
+        loop {
+            if closed.get() {
+                return Err(closed_error());
+            }
+            if let Some(value) = ready() {
+                return Ok(value);
+            }
+            let (woken, slot, waker) = wake_pair();
+            if let Some(attempt) = gate.join(waker) {
+                let result = lead().await;
+                attempt.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                return result;
+            }
+            if let Some(secs) = wait_secs {
+                let timer = RpcTimer::start(secs);
+                let _ = JsFuture::from(Promise::race(&Array::of2(&woken, timer.fired()))).await;
+            } else {
+                let _ = JsFuture::from(woken).await;
+            }
+            let outcome = slot.borrow_mut().take();
+            if closed.get() {
+                return Err(closed_error());
+            }
+            match outcome {
+                None => return Err(NostrAuthError::BunkerTimeout),
+                Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
+                    if m == RECONNECT_CANCELLED => {}
+                Some(Err(e)) => return Err(e),
+                Some(Ok(())) => return adopt(),
+            }
+        }
+    }
+
     /// A public key is public, so `get_public_key` proves nothing; NIP-44 waits for a checked
     /// signature. Concurrent callers share one challenge, so a signer that prompts per request asks
     /// once.
     async fn ensure_proven(session: &BunkerSession) -> Result<(), NostrAuthError> {
-        if session.conn.closed.get() {
-            return Err(closed_error());
-        }
-        for _ in 0..3 {
-            if session.conn.proven.get() {
-                return Ok(());
-            }
-            let (woken, slot, waker) = wake_pair();
-            if let Some(lead) = session.conn.proof_lock.join(waker) {
-                let result = prove(session).await;
-                lead.finish(result.clone());
-                return result;
-            }
-            let _ = JsFuture::from(woken).await;
-            let outcome = slot.borrow_mut().take();
-            match outcome {
-                Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
-                    if m == RECONNECT_CANCELLED => {}
-                Some(outcome) => return outcome,
-                None => {}
-            }
-        }
-        Err(NostrAuthError::EncryptionFailed(PROOF_FAILED.into()))
+        single_flight(
+            &session.conn.proof_lock,
+            &session.conn.closed,
+            None,
+            || session.conn.proven.get().then_some(()),
+            || Ok(()),
+            || prove(session),
+        )
+        .await
     }
 
     async fn prove(session: &BunkerSession) -> Result<(), NostrAuthError> {
@@ -760,50 +794,26 @@ mod imp {
         /// in-flight RPC until timeout.
         /// A follower waits as long as the leader can take: one open per relay.
         async fn ensure_ws(&self) -> Result<web_sys::WebSocket, NostrAuthError> {
-            if self.conn.closed.get() {
-                return Err(closed_error());
-            }
-            let current = self.conn.ws.borrow().clone();
-            let must_reconnect = self.conn.inflight.borrow().must_reconnect();
-            if let Some(ws) = current
-                && ws.ready_state() == web_sys::WebSocket::OPEN
-                && !must_reconnect
-            {
-                return Ok(ws);
-            }
-
             let rounds = u32::try_from(self.relays.len()).unwrap_or(u32::MAX);
             let wait_secs = self.timeout_secs.saturating_mul(rounds).saturating_add(1);
-            for _ in 0..3 {
-                let (woken, slot, waker) = wake_pair();
-                if let Some(lead) = self.conn.connect_lock.join(waker) {
-                    let result = self.do_reconnect().await;
-                    lead.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
-                    return result;
-                }
-
-                let timer = RpcTimer::start(wait_secs);
-                let race = Promise::race(&Array::of2(&woken, timer.fired()));
-                let _ = JsFuture::from(race).await;
-                let outcome = slot.borrow_mut().take();
-                if self.conn.closed.get() {
-                    return Err(closed_error());
-                }
-                match outcome {
-                    None => return Err(NostrAuthError::BunkerTimeout),
-                    Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
-                        if m == RECONNECT_CANCELLED => {}
-                    Some(Err(e)) => return Err(e),
-                    Some(Ok(())) => {
-                        return self.conn.ws.borrow().as_ref().cloned().ok_or_else(|| {
-                            NostrAuthError::BunkerConnectionFailed("reconnect failed".into())
-                        });
-                    }
-                }
-            }
-            Err(NostrAuthError::BunkerConnectionFailed(
-                RECONNECT_CANCELLED.into(),
-            ))
+            single_flight(
+                &self.conn.connect_lock,
+                &self.conn.closed,
+                Some(wait_secs),
+                || {
+                    let ws = self.conn.ws.borrow().clone()?;
+                    (ws.ready_state() == web_sys::WebSocket::OPEN
+                        && !self.conn.inflight.borrow().must_reconnect())
+                    .then_some(ws)
+                },
+                || {
+                    self.conn.ws.borrow().as_ref().cloned().ok_or_else(|| {
+                        NostrAuthError::BunkerConnectionFailed("reconnect failed".into())
+                    })
+                },
+                || self.do_reconnect(),
+            )
+            .await
         }
 
         /// Only called from `ensure_ws`, which serializes concurrent callers.
@@ -1119,6 +1129,58 @@ mod imp {
                 follow.await.is_ok(),
                 "follower failed after its leader was dropped"
             );
+        }
+
+        async fn follow_three_cancelled_leaders<F, Fut>(
+            s: &Rc<BunkerSession>,
+            call: F,
+        ) -> futures::channel::oneshot::Receiver<Result<(), NostrAuthError>>
+        where
+            F: Fn(Rc<BunkerSession>) -> Fut,
+            Fut: Future<Output = Result<(), NostrAuthError>> + 'static,
+        {
+            use futures::FutureExt as _;
+            let mut leader = Box::pin(call(Rc::clone(s)));
+            assert!((&mut leader).now_or_never().is_none());
+            let mut follower = Box::pin(call(Rc::clone(s)));
+            assert!((&mut follower).now_or_never().is_none());
+            let (tx, rx) = futures::channel::oneshot::channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send(follower.await);
+            });
+            for _ in 0..2 {
+                drop(leader);
+                leader = Box::pin(call(Rc::clone(s)));
+                assert!((&mut leader).now_or_never().is_none());
+                test_ws::tick(0).await;
+            }
+            drop(leader);
+            rx
+        }
+
+        #[wasm_bindgen_test]
+        async fn ws_follower_leads_after_repeated_cancelled_leaders() {
+            test_ws::install();
+            let s = Rc::new(session_on(&["wss://ok.example"]));
+            let rx =
+                follow_three_cancelled_leaders(
+                    &s,
+                    |s| async move { s.ensure_ws().await.map(|_| ()) },
+                )
+                .await;
+            let outcome = rx.await.unwrap();
+            assert!(outcome.is_ok(), "follower gave up: {outcome:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn proof_follower_rechecks_proven_after_repeated_cancelled_leaders() {
+            test_ws::install();
+            let s = Rc::new(session_on(&["wss://ok.example"]));
+            let rx = follow_three_cancelled_leaders(&s, |s| async move { ensure_proven(&s).await })
+                .await;
+            s.conn.proven.set(true);
+            let outcome = rx.await.unwrap();
+            assert!(outcome.is_ok(), "follower gave up: {outcome:?}");
         }
     }
 }
