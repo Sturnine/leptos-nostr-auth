@@ -2,6 +2,10 @@
     clippy::exhaustive_structs,
     reason = "#[component] generates the props structs, which cannot take attributes"
 )]
+#![expect(
+    clippy::empty_enums,
+    reason = "#[component] derives TypedBuilder, which emits uninhabited marker enums beside the props"
+)]
 use futures::future::{AbortHandle, Abortable};
 use leptos::portal::Portal;
 use leptos::prelude::*;
