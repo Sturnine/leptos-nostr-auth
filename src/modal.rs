@@ -1014,11 +1014,11 @@ fn StepReadOnly(
 
             <input
                 type="text"
-                placeholder="npub1... or nprofile1... or 64-char hex"
+                placeholder="npub1... or nprofile1..."
                 autocomplete="off"
                 spellcheck="false"
                 data-nostr-input="pubkey"
-                aria-label="Public key (npub, nprofile, or hex)"
+                aria-label="Public key (npub or nprofile)"
                 on:input=move |e| replace_secret(set_input, event_target_value(&e))
                 prop:value=move || input.get()
                 on:keydown=move |e: web_sys::KeyboardEvent| {
@@ -1392,7 +1392,9 @@ mod tests {
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
 
     fn read_only() -> AuthResult {
-        AuthResult::ReadOnly(USER.parse().unwrap())
+        AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: nostr::key::PublicKey::from_hex(USER).unwrap(),
+        })
     }
 
     #[test]
