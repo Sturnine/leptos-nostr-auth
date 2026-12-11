@@ -1419,7 +1419,7 @@ mod tests {
 
     fn sized_to(method: NostrConnectMethod, total: usize) -> NostrConnectMessage {
         let base = raw_request(method, vec![String::new()]).as_json().len();
-        raw_request(method, vec!["a".repeat(total - base)])
+        raw_request(method, vec!["a".repeat(total.saturating_sub(base))])
     }
 
     #[test]
