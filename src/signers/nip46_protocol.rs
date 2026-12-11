@@ -1681,6 +1681,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_drops_every_default_ignorable_character() {
+        for c in [
+            '\u{034F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{180B}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{0600}',
+            '\u{110BD}',
+        ] {
+            let out = sanitize_remote_text(&format!("a{c}b"));
+            assert_eq!(out, "ab", "U+{:04X} kept", c as u32);
+        }
+    }
+
+    #[test]
     fn signer_error_is_sanitised_and_capped() {
         let mut fx = Fx::new(NostrConnectMethod::SignEvent);
         let long = "x".repeat(500);
