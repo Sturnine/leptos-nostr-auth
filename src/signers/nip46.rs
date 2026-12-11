@@ -281,9 +281,9 @@ mod imp {
         AUTH_URL_TIMEOUT_SECS, AttemptLog, BunkerTarget, DeadlineAction, Effect, Handshake,
         HttpsUrl, Inflight, MAX_FRAME_CHARS, Overlay, Peer, PromptList, RECONNECT_CANCELLED,
         ReconnectGate, ReconnectOutcome, ReconnectWaker, RpcFailure, connect_request,
-        connect_result, event_frame, needs_connect, nip44_result, parse_bunker_uri, persisted_uri,
-        public_key_result, request_event, request_message, rotate_to_front, signed_event_result,
-        subscribe_frame,
+        connect_result, event_frame, message_too_large, needs_connect, nip44_result,
+        parse_bunker_uri, persisted_uri, public_key_result, request_event, request_message,
+        rotate_to_front, signed_event_result, subscribe_frame,
     };
     use crate::types::NostrAuthError;
 
@@ -682,11 +682,32 @@ mod imp {
         }
     }
 
+    /// The same size check `send_on` applies, run first so no proof is asked for a refused call.
+    fn refuse_oversize(
+        session: &BunkerSession,
+        request: &NostrConnectRequest,
+    ) -> Result<(), RpcFailure> {
+        let message = request_message(generate_request_id(), request, &session.perms);
+        if message_too_large(&message) {
+            Err(RpcFailure::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) async fn nip44_encrypt(
         session: &BunkerSession,
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, NostrAuthError> {
+        refuse_oversize(
+            session,
+            &NostrConnectRequest::Nip44Encrypt {
+                public_key: *peer,
+                text: plaintext.to_owned(),
+            },
+        )
+        .map_err(RpcFailure::into_encryption_error)?;
         ensure_proven(session).await?;
         let request = NostrConnectRequest::Nip44Encrypt {
             public_key: *peer,
@@ -704,6 +725,14 @@ mod imp {
         peer: &PublicKey,
         ciphertext: &str,
     ) -> Result<String, NostrAuthError> {
+        refuse_oversize(
+            session,
+            &NostrConnectRequest::Nip44Decrypt {
+                public_key: *peer,
+                ciphertext: ciphertext.to_owned(),
+            },
+        )
+        .map_err(RpcFailure::into_encryption_error)?;
         ensure_proven(session).await?;
         let request = NostrConnectRequest::Nip44Decrypt {
             public_key: *peer,
@@ -1072,6 +1101,50 @@ mod imp {
             let err = s.sign_event(&event).await.unwrap_err();
             assert!(
                 matches!(&err, NostrAuthError::SigningFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        async fn unproven_session_with_a_socket() -> (BunkerSession, JsValue) {
+            test_ws::install();
+            let s = session_on(&["wss://ok.example"]);
+            s.ensure_ws().await.unwrap();
+            let ws = test_ws::sockets().get(0);
+            test_ws::take_sent(&ws);
+            (s, ws)
+        }
+
+        #[wasm_bindgen_test]
+        async fn oversize_nip44_encrypt_is_refused_before_the_proof_prompt() {
+            let (s, ws) = unproven_session_with_a_socket().await;
+            let peer = Keys::generate().public_key();
+            let err = nip44_encrypt(&s, &peer, &"a".repeat(40_961))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::EncryptionFailed(t) if t.contains("too large")),
+                "{err:?}"
+            );
+            assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        #[wasm_bindgen_test]
+        async fn oversize_nip44_decrypt_is_refused_before_the_proof_prompt() {
+            let (s, ws) = unproven_session_with_a_socket().await;
+            let other = Keys::generate();
+            let ciphertext = nostr::nips::nip44::encrypt(
+                other.secret_key(),
+                &s.remote_pubkey,
+                "a".repeat(40_961),
+                nostr::nips::nip44::Version::V2,
+            )
+            .unwrap();
+            let err = nip44_decrypt(&s, &other.public_key(), &ciphertext)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, NostrAuthError::EncryptionFailed(t) if t.contains("too large")),
                 "{err:?}"
             );
             assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
