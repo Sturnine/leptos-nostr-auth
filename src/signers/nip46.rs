@@ -571,7 +571,7 @@ mod imp {
         BunkerSession::connect_with_keys(
             target,
             timeout_secs,
-            DEFAULT_BUNKER_PERMS,
+            "",
             Keys::new(secret_key),
             Handshake::Restore,
         )
@@ -1086,16 +1086,20 @@ mod imp {
                 "bunker://{}?relay=wss%3A%2F%2Fok.example",
                 remote.public_key().to_hex()
             );
-            let pairing = Box::pin(BunkerSession::connect_with_perms(&uri, 1, "sign_event:1"));
-            let Either::Right(_) = select(pairing, Box::pin(test_ws::tick(100))).await else {
-                unreachable!();
+            let mut pairing = Box::pin(BunkerSession::connect_with_perms(&uri, 1, "sign_event:1"));
+            let mut sent = Vec::new();
+            let frame = loop {
+                let Either::Right(_) = select(&mut pairing, Box::pin(test_ws::tick(1))).await
+                else {
+                    unreachable!("pairing settled with no signer answering");
+                };
+                if let Some(ws) = test_ws::sockets().iter().next() {
+                    sent.extend(test_ws::take_sent(&ws));
+                }
+                if let Some(frame) = sent.iter().find(|f| f.starts_with("[\"EVENT\"")) {
+                    break frame.clone();
+                }
             };
-            let ws = test_ws::sockets().get(0);
-            let frames = test_ws::take_sent(&ws);
-            let frame = frames
-                .into_iter()
-                .find(|f| f.starts_with("[\"EVENT\""))
-                .unwrap();
             let Ok(nostr::message::ClientMessage::Event(event)) =
                 nostr::message::ClientMessage::from_json(frame)
             else {
