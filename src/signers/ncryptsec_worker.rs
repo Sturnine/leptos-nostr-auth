@@ -243,7 +243,7 @@ mod imp {
                     deliver(&inbox, WorkerEvent::Error);
                 })
             };
-            // A reply that cannot be deserialized fires only this event,.
+            // A reply that cannot be deserialized fires only `messageerror`.
             let on_message_error = {
                 let inbox = Rc::clone(&inbox);
                 Closure::<dyn FnMut(MessageEvent)>::new(move |_| {
@@ -265,19 +265,15 @@ mod imp {
         }
 
         /// `None` means the timer fired.
-        async fn next(&self, timeout: Option<u32>) -> Option<WorkerEvent> {
+        async fn next(&self, timeout_secs: u32) -> Option<WorkerEvent> {
             // Safe because the ready-phase future runs on through the post and into the reply wait
             // within one microtask checkpoint, so no worker event can slip in between.
             self.inbox.borrow_mut().event = None;
             let (woken, resolve, _) = make_rpc_promise();
             self.inbox.borrow_mut().wake = Some(resolve);
-            if let Some(secs) = timeout {
-                let timer = RpcTimer::start(secs);
-                let race = Promise::race(&Array::of2(&woken, timer.fired()));
-                let _ = JsFuture::from(race).await;
-            } else {
-                let _ = JsFuture::from(woken).await;
-            }
+            let timer = RpcTimer::start(timeout_secs);
+            let race = Promise::race(&Array::of2(&woken, timer.fired()));
+            let _ = JsFuture::from(race).await;
             self.inbox.borrow_mut().event.take()
         }
     }
@@ -391,7 +387,7 @@ mod imp {
             return fallback(FallbackCause::ConstructorThrew, ncryptsec, password).await;
         };
         let guard = WorkerGuard::new(worker);
-        let ready = match guard.next(Some(READY_TIMEOUT_SECS)).await {
+        let ready = match guard.next(READY_TIMEOUT_SECS).await {
             None => Err(FallbackCause::ReadyTimeout),
             Some(WorkerEvent::Error) => Err(FallbackCause::LoadError),
             Some(WorkerEvent::Message(data)) => read_ready(&data),
@@ -426,7 +422,7 @@ mod imp {
         guard: &WorkerGuard,
         timeout_secs: u32,
     ) -> Result<SecretKey, NostrAuthError> {
-        match guard.next(Some(timeout_secs)).await {
+        match guard.next(timeout_secs).await {
             Some(WorkerEvent::Message(data)) => read_reply(&data),
             _ => Err(NostrAuthError::NcryptsecDecryptAborted),
         }
