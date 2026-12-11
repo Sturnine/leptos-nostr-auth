@@ -14,8 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::platform::{Os, Platform, effective_rp_id, passkey_option_visible, prf_capability};
 use crate::signers::{
     BunkerSession, Nip07Handle, PasskeySession, PendingPasskey, RawKeySession, ReadOnlyHandle,
-    auth_url_host, current_auth_url, dismiss_auth_prompt, register_auth_presenter,
-    unregister_auth_presenter,
+    auth_url_host, current_auth_prompt_id, current_auth_url, dismiss_auth_prompt,
+    dismiss_auth_prompt_id, register_auth_presenter, unregister_auth_presenter,
 };
 use std::sync::Arc;
 
@@ -119,6 +119,28 @@ const fn escape_action(composing: bool, open: bool, prompt_showing: bool) -> Esc
         (false, false, true) => EscapeAction::DismissPrompt,
         (true, _, _) | (false, false, false) => EscapeAction::Nothing,
     }
+}
+
+/// Every mounted modal hears one Escape, and the first fixes the prompt it dismisses so the rest
+/// cannot take the next one.
+fn escape_prompt(
+    last: &mut Option<(f64, Option<String>)>,
+    stamp: f64,
+    current: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some((seen, id)) = last
+        && seen.to_bits() == stamp.to_bits()
+    {
+        return id.clone();
+    }
+    let id = current();
+    *last = Some((stamp, id.clone()));
+    id
+}
+
+thread_local! {
+    static ESCAPE_PROMPT: core::cell::RefCell<Option<(f64, Option<String>)>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 /// A press that began on the panel and ended on the backdrop clicks their common ancestor, the backdrop.
@@ -353,7 +375,14 @@ pub fn NostrAuthModal(
                     untrack(current_auth_url).is_some(),
                 ) {
                     EscapeAction::Close => close(),
-                    EscapeAction::DismissPrompt => dismiss_auth_prompt(),
+                    EscapeAction::DismissPrompt => {
+                        let id = ESCAPE_PROMPT.with_borrow_mut(|last| {
+                            escape_prompt(last, e.time_stamp(), current_auth_prompt_id)
+                        });
+                        if let Some(id) = id {
+                            dismiss_auth_prompt_id(&id);
+                        }
+                    }
                     EscapeAction::Nothing => {}
                 }
             }
@@ -1551,6 +1580,17 @@ mod tests {
         assert!(enter_submits("Enter", false));
         assert!(!enter_submits("Enter", true));
         assert!(!enter_submits("a", false));
+    }
+
+    #[test]
+    fn one_escape_dismisses_one_prompt() {
+        let mut last = None;
+        let first = escape_prompt(&mut last, 5.0, || Some("a".to_owned()));
+        let second = escape_prompt(&mut last, 5.0, || Some("b".to_owned()));
+        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(second.as_deref(), Some("a"));
+        let next = escape_prompt(&mut last, 6.0, || Some("b".to_owned()));
+        assert_eq!(next.as_deref(), Some("b"));
     }
 
     #[test]

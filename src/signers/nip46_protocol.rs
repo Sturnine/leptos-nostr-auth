@@ -285,6 +285,10 @@ impl PromptList {
         self.0.pop();
     }
 
+    pub(super) fn current_id(&self) -> Option<&str> {
+        self.0.last().map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn current(&self) -> Option<&str> {
         self.0.last().map(|(_, url)| url.as_str())
     }
@@ -1844,6 +1848,7 @@ mod tests {
         prompts.upsert("a".into(), link("a"));
         prompts.remove_current();
         assert_eq!(prompts.current(), Some("https://s.example/b"));
+        assert_eq!(prompts.current_id(), Some("b"));
     }
 
     #[test]
