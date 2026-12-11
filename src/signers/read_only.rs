@@ -22,9 +22,7 @@ impl core::str::FromStr for ReadOnlyHandle {
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let input = input.trim();
         if input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(NostrAuthError::InvalidPublicKey(
-                "Paste an npub or nprofile, not a hex key.".into(),
-            ));
+            return Err(NostrAuthError::HexPublicKey);
         }
         let Ok(public_key) = PublicKey::from_bech32(input) else {
             return Err(NostrAuthError::InvalidPublicKey(
@@ -56,7 +54,8 @@ mod tests {
     }
 
     fn assert_rejected(input: &str) {
-        let Err(error @ NostrAuthError::InvalidPublicKey(_)) = input.parse::<ReadOnlyHandle>()
+        let Err(error @ (NostrAuthError::InvalidPublicKey(_) | NostrAuthError::HexPublicKey)) =
+            input.parse::<ReadOnlyHandle>()
         else {
             unreachable!("accepted or mistyped {input}");
         };
@@ -92,10 +91,13 @@ mod tests {
     #[test]
     fn readonly_refuses_hex_key() {
         let secret = "0000000000000000000000000000000000000000000000000000000000000001";
-        let Err(NostrAuthError::InvalidPublicKey(message)) = secret.parse::<ReadOnlyHandle>()
-        else {
+        let Err(error) = secret.parse::<ReadOnlyHandle>() else {
             unreachable!("hex accepted");
         };
-        assert_eq!(message, "Paste an npub or nprofile, not a hex key.");
+        assert!(matches!(error, NostrAuthError::HexPublicKey));
+        assert_eq!(
+            error.to_string(),
+            "Paste an npub or nprofile, not a hex key."
+        );
     }
 }

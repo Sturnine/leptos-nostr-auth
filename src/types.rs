@@ -502,6 +502,9 @@ pub enum NostrAuthError {
     /// key, where the same session restores once fixed. It does not prove the session is dead.
     #[error("Invalid public key format: {0}")]
     InvalidPublicKey(String),
+    /// A 64-character hex key was pasted where only `npub` or `nprofile` is accepted.
+    #[error("Paste an npub or nprofile, not a hex key.")]
+    HexPublicKey,
     /// The supplied bunker URI was malformed.
     #[error("Invalid bunker URI: {0}")]
     InvalidBunkerUri(String),
