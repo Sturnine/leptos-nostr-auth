@@ -61,7 +61,8 @@ impl BunkerSession {
     /// Returns an error when called with SSR features, when connection fails,
     /// or when given a `nostrconnect://` URI (client-initiated pairing is not
     /// yet supported). Returns [`NostrAuthError::BunkerAuthRequired`] when the signer asks for
-    /// approval and no modal is mounted to show the link when the timeout fires.
+    /// approval and no modal is mounted to show the link when the timeout fires. A relay that
+    /// refuses the connection request is [`NostrAuthError::BunkerRelayRefused`].
     pub async fn connect(uri: &str, timeout_secs: u32) -> Result<Self, NostrAuthError> {
         Self::connect_with_perms(uri, timeout_secs, DEFAULT_BUNKER_PERMS).await
     }
@@ -129,10 +130,12 @@ impl BunkerSession {
     /// Returns an error when called with SSR features or when signing fails. Returns
     /// [`NostrAuthError::BunkerAuthRequired`] when the signer asks for approval and no modal is
     /// mounted to show the link, and [`NostrAuthError::BunkerSessionClosed`] once the session was
-    /// closed. The request and the returned event follow the contract on
+    /// closed. A relay that refuses the request is [`NostrAuthError::BunkerRelayRefused`]. The
+    /// request and the returned event follow the contract on
     /// [`crate::AuthResult::sign_event`]: a returned event from another key is
     /// [`NostrAuthError::SignerKeyMismatch`], and any other refusal is
-    /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`].
+    /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`]. A request too large to
+    /// send, or whose answer would be, is [`NostrAuthError::SigningFailed`] before anything is sent.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
         imp::sign_event(self, event_json).await
     }
@@ -152,9 +155,11 @@ impl BunkerSession {
     /// answers with something malformed; a refusal's text is the signer's, sanitized and capped.
     /// [`NostrAuthError::BunkerSessionClosed`] once closed, for a valid peer.
     /// [`NostrAuthError::BunkerAuthRequired`] when the signer asks for approval and no modal is
-    /// mounted to show the link, and [`NostrAuthError::BunkerTimeout`] or
-    /// [`NostrAuthError::BunkerConnectionFailed`] for a transport failure. With SSR features a valid
-    /// `peer` gets [`NostrAuthError::EncryptionUnavailable`].
+    /// mounted to show the link, [`NostrAuthError::BunkerRelayRefused`] when the relay refuses the
+    /// request, and [`NostrAuthError::BunkerTimeout`] or [`NostrAuthError::BunkerConnectionFailed`]
+    /// for a transport failure. A request too large to send, or whose answer would be, is
+    /// [`NostrAuthError::EncryptionFailed`] before anything is sent. With SSR features a valid `peer`
+    /// gets [`NostrAuthError::EncryptionUnavailable`].
     pub async fn nip44_encrypt(
         &self,
         peer: &PublicKey,
