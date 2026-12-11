@@ -25,8 +25,8 @@ pub use ncryptsec_worker::run_ncryptsec_worker;
 pub use nip07::Nip07Handle;
 pub use nip46::BunkerSession;
 pub(crate) use nip46::{
-    auth_url_host, current_auth_url, dismiss_auth_prompt, register_auth_presenter,
-    unregister_auth_presenter,
+    auth_url_host, current_auth_prompt_id, current_auth_url, dismiss_auth_prompt,
+    dismiss_auth_prompt_id, register_auth_presenter, unregister_auth_presenter,
 };
 pub use passkey::PasskeySession;
 pub(crate) use passkey::PendingPasskey;

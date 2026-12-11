@@ -223,6 +223,24 @@ pub fn dismiss_auth_prompt() {
     imp::dismiss_auth_prompt();
 }
 
+/// The id of the approval link on show, read without tracking.
+#[cfg_attr(
+    feature = "ssr",
+    expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
+)]
+pub fn current_auth_prompt_id() -> Option<String> {
+    imp::current_auth_prompt_id()
+}
+
+/// Stop showing one approval link, whatever else is on show. Its request continues until its deadline.
+#[cfg_attr(
+    feature = "ssr",
+    expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
+)]
+pub fn dismiss_auth_prompt_id(id: &str) {
+    imp::dismiss_auth_prompt_id(id);
+}
+
 #[cfg_attr(
     feature = "ssr",
     expect(clippy::missing_const_for_fn, reason = "only the server stub is const")
@@ -291,6 +309,14 @@ mod imp {
 
     pub(super) fn dismiss_auth_prompt() {
         PROMPTS.with(|prompts| prompts.update(PromptList::remove_current));
+    }
+
+    pub(super) fn current_auth_prompt_id() -> Option<String> {
+        PROMPTS.with(|prompts| prompts.with_untracked(|list| list.current_id().map(str::to_owned)))
+    }
+
+    pub(super) fn dismiss_auth_prompt_id(id: &str) {
+        remove_prompt(id);
     }
 
     pub(super) fn register_auth_presenter() {
@@ -1161,6 +1187,12 @@ mod imp {
 
     pub(super) const fn dismiss_auth_prompt() {}
 
+    pub(super) const fn current_auth_prompt_id() -> Option<String> {
+        None
+    }
+
+    pub(super) const fn dismiss_auth_prompt_id(_id: &str) {}
+
     pub(super) const fn register_auth_presenter() {}
 
     pub(super) const fn unregister_auth_presenter() {}
@@ -1362,6 +1394,24 @@ mod tests {
         assert!(!inflight.borrow().contains("a"));
         assert_eq!(current_auth_url(), None);
     }
+
+    #[test]
+    fn dismissing_by_id_leaves_the_others() {
+        imp::show_prompt(
+            "a".to_owned(),
+            parse_auth_url("https://s.example/a").unwrap(),
+        );
+        imp::show_prompt(
+            "b".to_owned(),
+            parse_auth_url("https://s.example/b").unwrap(),
+        );
+        assert_eq!(current_auth_prompt_id().as_deref(), Some("b"));
+        dismiss_auth_prompt_id("b");
+        dismiss_auth_prompt_id("b");
+        assert_eq!(current_auth_url().as_deref(), Some("https://s.example/a"));
+        dismiss_auth_prompt_id("a");
+        assert_eq!(current_auth_prompt_id(), None);
+    }
 }
 
 #[cfg(test)]
@@ -1441,6 +1491,8 @@ pub(super) mod server_tests {
     fn prompt_facades_do_nothing_on_server() {
         register_auth_presenter();
         dismiss_auth_prompt();
+        dismiss_auth_prompt_id("a");
+        assert_eq!(current_auth_prompt_id(), None);
         unregister_auth_presenter();
         assert_eq!(current_auth_url(), None);
     }
