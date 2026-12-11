@@ -15,7 +15,7 @@ repo=https://github.com/Sturnine/leptos-nostr-auth
 current=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
 context=$(git cliff --config cliff.toml --unreleased --bump --context)
 # git-cliff's own previous version may be a tag that HEAD does not contain.
-previous=$(git tag --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p)
+previous=$(git tag --merged HEAD --sort=-v:refname | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sed -n 1p)
 previous=${previous#v}
 
 restored='' link=''
@@ -26,7 +26,7 @@ if [[ $previous != "$current" ]]; then
   fi
   above=$(curl -sSf --retry 3 --retry-all-errors -A "leptos-nostr-auth release workflow ($repo)" \
     https://crates.io/api/v1/crates/leptos-nostr-auth/versions \
-    | jq -r --arg p "$previous" 'if .meta.next_page then error("paginated") else . end | [.versions[].num | select((split(".") | map(tonumber)) > ($p | split(".") | map(tonumber)))] | join(", ")')
+    | jq -r --arg p "$previous" 'if .meta.next_page then error("paginated") else . end | def v: sub("[-+].*$"; "") | split(".") | map(tonumber); [.versions[] | select(.yanked | not) | .num | select(v > ($p | v))] | join(", ")')
   [[ -z $above ]] || { echo "::error::crates.io has $above, released after v$previous; re-run its release so it is tagged" >&2; exit 1; }
   # A supersede merged after the superseded version shipped deleted that version's section.
   if ! grep -qF "## [$previous] - " CHANGELOG.md; then
