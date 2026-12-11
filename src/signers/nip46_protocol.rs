@@ -45,8 +45,7 @@ const UNEXPECTED_RESULT: &str = "remote signer sent an unexpected result";
 /// Fixed text for a refused `auth_url`. It must never quote the URL.
 const REFUSED_AUTH_URL: &str = "remote signer sent an approval link that is not a safe https URL";
 const REQUEST_BUILD_FAILED: &str = "could not build the request";
-const REQUEST_TOO_LARGE: &str =
-    "request is too large for a remote signer, so it was not sent";
+const REQUEST_TOO_LARGE: &str = "request is too large for a remote signer, so it was not sent";
 /// Fixed text for a socket that went away. A close carries nothing trusted.
 const SOCKET_LOST: &str = "relay connection lost";
 const SOCKET_REPLACED: &str = "relay connection replaced while this request was pending; the signer may still have received it, so check before retrying";
@@ -227,9 +226,9 @@ fn answer_too_large(message: &NostrConnectMessage, plaintext_len: usize) -> bool
     };
     match method {
         NostrConnectMethod::SignEvent => plaintext_len > MAX_SIGN_EVENT_BYTES,
-        NostrConnectMethod::Nip44Encrypt => {
-            params.get(1).is_some_and(|text| text.len() > MAX_NIP44_ENCRYPT_TEXT_BYTES)
-        }
+        NostrConnectMethod::Nip44Encrypt => params
+            .get(1)
+            .is_some_and(|text| text.len() > MAX_NIP44_ENCRYPT_TEXT_BYTES),
         _ => false,
     }
 }
@@ -1472,7 +1471,6 @@ mod tests {
         assert!(only_outcome(fx.feed(&got)).is_ok());
         assert!(!fx.pending());
     }
-
 
     #[test]
     fn connect_perms_are_the_configured_list() {
