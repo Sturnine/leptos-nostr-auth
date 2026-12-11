@@ -449,6 +449,14 @@ pub struct NostrAuthConfig {
     /// configured worker that fails to start falls back to the same path and logs one
     /// `console.warn`. The README explains how to build and serve the worker script.
     pub ncryptsec_worker_url: Option<String>,
+    /// NIP-46 permissions requested from the signer when pairing, as the comma-separated `perms`
+    /// parameter of `connect` (default: `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"`).
+    ///
+    /// A signer that ignores the list is unaffected. Narrow it to `"sign_event,get_public_key"` when
+    /// the app never calls [`BunkerSession::nip44_encrypt`] or [`BunkerSession::nip44_decrypt`], so a
+    /// stolen pairing key cannot decrypt. NIP-44 callers must keep those two. Only a fresh pairing
+    /// sends it; restoring a saved session does not.
+    pub bunker_perms: String,
 }
 
 impl Default for NostrAuthConfig {
@@ -463,9 +471,13 @@ impl Default for NostrAuthConfig {
             rp_id: None,
             rp_name: "Nostr App".to_owned(),
             ncryptsec_worker_url: None,
+            bunker_perms: DEFAULT_BUNKER_PERMS.to_owned(),
         }
     }
 }
+
+/// The `perms` sent when pairing a bunker, unless [`NostrAuthConfig::bunker_perms`] says otherwise.
+pub const DEFAULT_BUNKER_PERMS: &str = "sign_event,get_public_key,nip44_encrypt,nip44_decrypt";
 
 /// Errors returned by authentication operations.
 #[derive(Debug, Error, Clone)]
@@ -560,6 +572,14 @@ pub enum NostrAuthError {
 mod tests {
     use super::*;
     use nostr::key::Keys;
+
+    #[test]
+    fn default_bunker_perms_are_unchanged() {
+        assert_eq!(
+            NostrAuthConfig::default().bunker_perms,
+            "sign_event,get_public_key,nip44_encrypt,nip44_decrypt"
+        );
+    }
 
     #[test]
     fn method_names_are_stable() {

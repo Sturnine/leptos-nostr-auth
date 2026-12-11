@@ -23,7 +23,6 @@ pub(super) const MAX_BUNKER_RELAYS: usize = 5;
 /// Extra wait granted once to a request whose link a mounted modal can show.
 pub(super) const AUTH_URL_TIMEOUT_SECS: u32 = 300;
 pub(super) const SUBSCRIPTION_ID: &str = "nip46-persistent";
-pub(super) const CONNECT_PERMS: &str = "sign_event,get_public_key,nip44_encrypt,nip44_decrypt";
 /// A genuine response is at most about 88 KB of NIP-44 base64 plus its envelope.
 pub(super) const MAX_FRAME_CHARS: usize = 262_144;
 const MAX_AUTH_URL_BYTES: usize = 2048;
@@ -184,7 +183,11 @@ pub(super) fn connect_request(handshake: &Handshake, remote: PublicKey) -> Nostr
 
 /// Build a request with our own id. Upstream's `request()` uses 32-bit ids, and its `Connect`
 /// params drop the requested permissions.
-pub(super) fn request_message(id: String, request: &NostrConnectRequest) -> NostrConnectMessage {
+pub(super) fn request_message(
+    id: String,
+    request: &NostrConnectRequest,
+    perms: &str,
+) -> NostrConnectMessage {
     let params = match request {
         NostrConnectRequest::Connect {
             remote_signer_public_key,
@@ -192,7 +195,7 @@ pub(super) fn request_message(id: String, request: &NostrConnectRequest) -> Nost
         } => vec![
             remote_signer_public_key.to_hex(),
             secret.clone().unwrap_or_default(),
-            CONNECT_PERMS.to_owned(),
+            perms.to_owned(),
         ],
         other => other.params(),
     };
@@ -963,6 +966,7 @@ mod tests {
     use super::*;
     use crate::signers::MAX_REMOTE_TEXT_CHARS;
     use crate::signers::event_contract::prepare;
+    use crate::types::DEFAULT_BUNKER_PERMS;
     use nostr::event::Tags;
 
     const ID: &str = "req-1";
@@ -1104,7 +1108,11 @@ mod tests {
         let client = Keys::generate();
         let remote = Keys::generate().public_key();
         let at = Timestamp::from_secs(AT);
-        let message = request_message("1".into(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            "1".into(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let ev = request_event(&client, remote, &message, at).unwrap();
         assert_eq!(ev.kind, Kind::NostrConnect);
         assert_eq!(ev.kind.as_u16(), 24133);
@@ -1124,7 +1132,11 @@ mod tests {
     fn wasm_nip46_event_signs_with_js_date_clock() {
         let client = Keys::generate();
         let remote = Keys::generate().public_key();
-        let message = request_message("1".into(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            "1".into(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let ev = request_event(
             &client,
             remote,
@@ -1199,7 +1211,11 @@ mod tests {
     }
 
     fn reflected(fx: &Fx) -> serde_json::Value {
-        let message = request_message(ID.to_owned(), &NostrConnectRequest::GetPublicKey);
+        let message = request_message(
+            ID.to_owned(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let request = request_event(
             &fx.client,
             fx.remote.public_key(),
@@ -1233,7 +1249,11 @@ mod tests {
     #[test]
     fn rejects_request_shape_from_real_signer() {
         let mut fx = Fx::new(NostrConnectMethod::Connect);
-        let plaintext = request_message(ID.to_owned(), &NostrConnectRequest::GetPublicKey);
+        let plaintext = request_message(
+            ID.to_owned(),
+            &NostrConnectRequest::GetPublicKey,
+            DEFAULT_BUNKER_PERMS,
+        );
         let event = fx.signed(&plaintext.as_json());
         assert_dropped(&mut fx, &frame(&event));
     }
@@ -1341,10 +1361,34 @@ mod tests {
         request_event(
             &fx.client,
             fx.remote.public_key(),
-            &request_message(ID.to_owned(), request),
+            &request_message(ID.to_owned(), request, DEFAULT_BUNKER_PERMS),
             Timestamp::from_secs(AT),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn connect_perms_are_the_configured_list() {
+        let fx = Fx::new(NostrConnectMethod::Connect);
+        let remote = fx.remote.public_key();
+        let pair = Handshake::Pair { secret: None };
+        let message =
+            |perms: &str| request_message(ID.to_owned(), &connect_request(&pair, remote), perms);
+        let event = |perms: &str| {
+            request_event(
+                &fx.client,
+                remote,
+                &message(perms),
+                Timestamp::from_secs(AT),
+            )
+            .unwrap()
+        };
+        let perms = decrypted_params(&fx, &event("sign_event:1,get_public_key")).pop();
+        assert_eq!(perms.as_deref(), Some("sign_event:1,get_public_key"));
+        assert_eq!(
+            DEFAULT_BUNKER_PERMS,
+            "sign_event,get_public_key,nip44_encrypt,nip44_decrypt"
+        );
     }
 
     #[test]
@@ -1357,15 +1401,27 @@ mod tests {
         let event = wire(&fx, &connect_request(&pair, remote));
         assert_eq!(
             decrypted_params(&fx, &event),
-            [remote.to_hex(), "s3".to_owned(), CONNECT_PERMS.to_owned()]
+            [
+                remote.to_hex(),
+                "s3".to_owned(),
+                DEFAULT_BUNKER_PERMS.to_owned()
+            ]
         );
         let bare = Handshake::Pair { secret: None };
         let event = wire(&fx, &connect_request(&bare, remote));
         assert_eq!(
             decrypted_params(&fx, &event),
-            [remote.to_hex(), String::new(), CONNECT_PERMS.to_owned()]
+            [
+                remote.to_hex(),
+                String::new(),
+                DEFAULT_BUNKER_PERMS.to_owned()
+            ]
         );
-        let message = request_message(ID.to_owned(), &connect_request(&pair, remote));
+        let message = request_message(
+            ID.to_owned(),
+            &connect_request(&pair, remote),
+            DEFAULT_BUNKER_PERMS,
+        );
         assert_eq!(
             message.to_request().unwrap(),
             NostrConnectRequest::Connect {
