@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+### Added
+
+- Accept ws:// bunker relays on a matching onion or i2p origin
+- **Breaking:** Make the bunker pairing permissions configurable
+
+### Changed
+
+- Drop the unused untimed worker wait
+- Stop mapping an IP origin to localhost
+- Require nostr 0.45.10
+
+### Fixed
+
+- **Breaking:** Refuse bunker requests over the NIP-44 limit and end a dismissed approval wait
+- **Breaking:** Refuse hex keys in read-only sign-in and name an nsec pasted as ncryptsec
+- Close on backdrop only when the press started there
+- Ignore Escape and Enter that end an IME composition
+- Give the approval link its href only after the arming delay
+- Hide the passkey option on an IP-address origin
+- Let one Escape dismiss one approval link across mounted modals
+- Open the login modal when a click-started restore is dropped
+- Wait for a late window.nostr before a restore reports no extension
+- Show only the hex-key hint when read-only refuses hex
+- Keep a waiting bunker call going after its leader is cancelled
+- Stop an ncryptsec unlock that hangs on a silent worker
+- Cancel the pending paint frame and start timers without a window
+- Wipe the browser's PRF output buffer and read it once
+- Show fixed text for unknown browser errors and report missing passkey support
+- Strip every default-ignorable character from remote text
+- **Breaking:** List LoginMethod::all in the order the modal shows
+- **Breaking:** Report a relay refusal as BunkerRelayRefused with a fixed line
+- Let large genuine bunker answers through and refuse requests whose answer would not fit
+- Drop the hex-key caveat from the read-only warning
+- Name an uppercase nsec pasted as ncryptsec
+- Survive an approval link that goes away before it arms
+- Refuse an oversized request before asking for proof
+- Tell two quick Escape presses apart
+- Ignore Safari's IME commit Enter
+- Admit escape-heavy bunker decrypt answers
+
+### Documentation
+
+- List the relay refusal among bunker errors
+- List what breaks when upgrading from 0.3
+
 ## [0.3.2] - 2026-11-26
 
 ### Added
@@ -128,7 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release.
 
-[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.1.0...v0.3.0
