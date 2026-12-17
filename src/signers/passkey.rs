@@ -217,8 +217,9 @@ mod imp {
 
     async fn await_credential(credential: JsFuture) -> Result<JsValue, NostrAuthError> {
         credential.await.map_err(|e| {
-            web_sys::console::error_1(&e);
-            NostrAuthError::PasskeyFailed(js_err_msg(&e))
+            let message = js_err_msg(&e);
+            tracing::error!(%message, "passkey ceremony failed");
+            NostrAuthError::PasskeyFailed(message)
         })
     }
 

@@ -316,12 +316,7 @@ pub fn NostrAuthProvider(
                 }
                 set_restore_error.set(None);
             }
-            Err(e) => {
-                web_sys::console::info_1(
-                    &format!("leptos-nostr-auth: session restore failed: {e}").into(),
-                );
-                set_restore_error.set(Some(e));
-            }
+            Err(e) => set_restore_error.set(Some(e)),
         }
         set_restoring.set(false);
         landed
@@ -329,12 +324,12 @@ pub fn NostrAuthProvider(
 
     // Reads storage afresh, because a logout during the consumer's first render runs before this.
     // get_untracked() avoids re-running when a login saves the session.
-                let timeout = cfg.with_value(|c| c.bunker_timeout_secs);
     Effect::new(move |_| {
         set_settled.set(true);
         let session = stored_session.get_untracked();
         match (plan_for(session.as_ref()), session) {
             (RestorePlan::Restore, Some(session)) => {
+                let timeout = cfg.with_value(|c| c.bunker_timeout_secs);
                 let (handle, registration) = AbortHandle::new_pair();
                 restore_handle.set_value(Some(handle));
                 set_restoring.set(true);
