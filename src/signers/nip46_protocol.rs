@@ -341,7 +341,7 @@ pub(super) fn parse_auth_url(raw: &str) -> Option<HttpsUrl> {
     let parsed: String = url.into();
     (parsed.len() <= MAX_AUTH_URL_BYTES).then_some(HttpsUrl(parsed))
 }
-
+#[derive(Debug)]
 pub(super) enum RpcFailure {
     Timeout {
         /// A verified signer had already answered this request.
@@ -375,44 +375,6 @@ pub(super) enum RpcFailure {
     /// The request is over NIP-44's plaintext limit, so no signer could read it. Nothing was sent.
     TooLarge,
     SessionClosed,
-}
-
-impl fmt::Debug for RpcFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timeout {
-                signer_answered,
-                relay_asked_auth,
-            } => f
-                .debug_struct("Timeout")
-                .field("signer_answered", signer_answered)
-                .field("relay_asked_auth", relay_asked_auth)
-                .finish(),
-            Self::AuthRequired => f.write_str("AuthRequired"),
-            Self::Socket(e) => f.debug_tuple("Socket").field(e).finish(),
-            Self::SocketLost {
-                signer_answered,
-                replaced,
-            } => f
-                .debug_struct("SocketLost")
-                .field("signer_answered", signer_answered)
-                .field("replaced", replaced)
-                .finish(),
-            Self::Relay {
-                reason,
-                signer_answered,
-            } => f
-                .debug_struct("Relay")
-                .field("reason", reason)
-                .field("signer_answered", signer_answered)
-                .finish(),
-            Self::Signer(text) => f.debug_tuple("Signer").field(text).finish(),
-            Self::Malformed(text) => f.debug_tuple("Malformed").field(text).finish(),
-            Self::Build => f.write_str("Build"),
-            Self::TooLarge => f.write_str("TooLarge"),
-            Self::SessionClosed => f.write_str("SessionClosed"),
-        }
-    }
 }
 
 impl RpcFailure {
