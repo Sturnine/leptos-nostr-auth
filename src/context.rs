@@ -306,7 +306,8 @@ pub fn NostrAuthProvider(
     });
 
     let land_restore = move |result: Result<AuthResult, NostrAuthError>| {
-        let landed = stored_session.with_untracked(|s| restore_lands(s.as_ref(), &result));
+        let stored = cfg.with_value(|c| read_session(&c.storage_key));
+        let landed = restore_lands(stored.as_ref(), &result);
         match result {
             Ok(result) => {
                 if landed {
@@ -445,10 +446,9 @@ pub fn NostrAuthProvider(
     let on_auth_callback = Callback::new(move |result: AuthResult| {
         cancel_restore();
         let next = result.to_persisted_session();
-        let action = stored_session.with_untracked(|s| {
-            let persist = cfg.with_value(|c| c.persist_session);
-            login_storage_action(persist, s.as_ref(), &result.public_key(), next)
-        });
+        let stored = cfg.with_value(|c| read_session(&c.storage_key));
+        let persist = cfg.with_value(|c| c.persist_session);
+        let action = login_storage_action(persist, stored.as_ref(), &result.public_key(), next);
         match action {
             LoginStorageAction::Keep => {}
             LoginStorageAction::Overwrite {
