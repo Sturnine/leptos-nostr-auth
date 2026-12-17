@@ -5,14 +5,13 @@ impl RawKeySession {
     /// Decrypt a NIP-49 `ncryptsec1...` string in a dedicated web worker, so scrypt does not freeze
     /// the page and its memory is freed with the worker.
     ///
-    /// Without a URL, or when the worker cannot start, this decrypts on the main thread like
-    /// [`RawKeySession::from_ncryptsec`], after yielding for a paint. Once the request is sent
-    /// there is no fallback. Dropping the future terminates the worker.
+    /// Without a URL this decrypts on the main thread like [`RawKeySession::from_ncryptsec`], after
+    /// yielding for a paint. With one it never does. Dropping the future terminates the worker.
     ///
     /// # Errors
     ///
     /// The same errors as [`RawKeySession::from_ncryptsec`], plus
-    /// [`NostrAuthError::NcryptsecDecryptAborted`].
+    /// [`NostrAuthError::NcryptsecWorkerFailed`] and [`NostrAuthError::NcryptsecDecryptAborted`].
     pub(crate) async fn from_ncryptsec_off_thread(
         ncryptsec: &str,
         password: &str,
@@ -43,7 +42,6 @@ pub fn run_ncryptsec_worker() {
 #[cfg(not(feature = "ssr"))]
 mod imp {
     use core::cell::{Cell, RefCell};
-    use core::fmt;
     use std::rc::Rc;
 
     use js_sys::{Array, Promise, Uint8Array};
@@ -60,7 +58,9 @@ mod imp {
 
     const VERSION: u32 = 1;
     const READY: &str = "leptos-nostr-auth/ncryptsec-worker";
-    const READY_TIMEOUT_SECS: u32 = 10;
+    /// Long enough to fetch and compile the worker over a slow link such as Tor: a worker terminated
+    /// while it loads starts the next attempt from nothing.
+    const READY_TIMEOUT_SECS: u32 = 60;
     const REPLY_BASE_SECS: u32 = 60;
     const KEY_LEN: u32 = 32;
 
@@ -87,62 +87,28 @@ mod imp {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum ReplyCheck {
-        Key,
-        WrongPassword,
-        Invalid(String),
-        Malformed,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum FallbackCause {
-        NoUrl,
-        ConstructorThrew,
-        LoadError,
-        ReadyTimeout,
-        VersionMismatch,
-    }
-
-    impl FallbackCause {
-        const fn warns(self) -> bool {
-            !matches!(self, Self::NoUrl)
-        }
-    }
-
-    impl fmt::Display for FallbackCause {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::NoUrl => f.write_str("no worker URL is configured"),
-                Self::ConstructorThrew => f.write_str("the Worker constructor threw"),
-                Self::LoadError => f.write_str("the worker failed to load"),
-                Self::ReadyTimeout => {
-                    write!(f, "the worker was not ready within {READY_TIMEOUT_SECS} s")
-                }
-                Self::VersionMismatch => f.write_str(
-                    "the worker speaks another protocol version, possibly a stale cached file",
-                ),
-            }
-        }
-    }
-
     /// Only a stale or foreign script can send anything but the current ready message.
-    fn check_ready(tag: Option<&str>, version_matches: bool) -> Result<(), FallbackCause> {
+    fn check_ready(tag: Option<&str>, version_matches: bool) -> Result<(), NostrAuthError> {
         if tag == Some(READY) && version_matches {
             Ok(())
         } else {
-            Err(FallbackCause::VersionMismatch)
+            Err(NostrAuthError::NcryptsecWorkerFailed)
         }
     }
 
-    fn check_reply(status: Option<&str>, key_len: Option<u32>, text: Option<String>) -> ReplyCheck {
-        match status.and_then(Status::from_tag) {
-            Some(Status::Key) if key_len == Some(KEY_LEN) => ReplyCheck::Key,
-            Some(Status::WrongPassword) => ReplyCheck::WrongPassword,
-            Some(Status::Invalid) => text.map_or(ReplyCheck::Malformed, |text| {
-                ReplyCheck::Invalid(sanitize_remote_text(&text))
-            }),
-            _ => ReplyCheck::Malformed,
+    /// `Ok` means the body holds the key.
+    fn check_reply(
+        status: Option<&str>,
+        key_len: Option<u32>,
+        text: Option<String>,
+    ) -> Result<(), NostrAuthError> {
+        match (status.and_then(Status::from_tag), text) {
+            (Some(Status::Key), _) if key_len == Some(KEY_LEN) => Ok(()),
+            (Some(Status::WrongPassword), _) => Err(NostrAuthError::WrongPassword),
+            (Some(Status::Invalid), Some(text)) => Err(NostrAuthError::InvalidNcryptsec(
+                sanitize_remote_text(&text),
+            )),
+            _ => Err(NostrAuthError::NcryptsecDecryptAborted),
         }
     }
 
@@ -155,9 +121,9 @@ mod imp {
         }
     }
 
-    fn read_ready(data: &JsValue) -> Result<(), FallbackCause> {
+    fn read_ready(data: &JsValue) -> Result<(), NostrAuthError> {
         if !Array::is_array(data) {
-            return Err(FallbackCause::VersionMismatch);
+            return Err(NostrAuthError::NcryptsecWorkerFailed);
         }
         let data: &Array = data.unchecked_ref();
         check_ready(data.get(0).as_string().as_deref(), data.get(1) == VERSION)
@@ -180,14 +146,10 @@ mod imp {
             body.fill(0, 0, len);
             len
         });
-        match check_reply(status.as_deref(), body_len, body_value.as_string()) {
-            ReplyCheck::Key => SecretKey::from_slice(key.as_slice())
-                .ok()
-                .ok_or(NostrAuthError::NcryptsecDecryptAborted),
-            ReplyCheck::WrongPassword => Err(NostrAuthError::WrongPassword),
-            ReplyCheck::Invalid(text) => Err(NostrAuthError::InvalidNcryptsec(text)),
-            ReplyCheck::Malformed => Err(NostrAuthError::NcryptsecDecryptAborted),
-        }
+        check_reply(status.as_deref(), body_len, body_value.as_string())?;
+        SecretKey::from_slice(key.as_slice())
+            .ok()
+            .ok_or(NostrAuthError::NcryptsecDecryptAborted)
     }
 
     enum WorkerEvent {
@@ -201,18 +163,12 @@ mod imp {
         wake: Option<js_sys::Function>,
     }
 
-    #[expect(dead_code, reason = "held to keep the closures alive, never read")]
-    struct Handlers {
-        message: Closure<dyn FnMut(MessageEvent)>,
-        error: Closure<dyn FnMut(web_sys::Event)>,
-        message_error: Closure<dyn FnMut(MessageEvent)>,
-    }
-
     /// Dropping it terminates the worker, which frees all its memory, scrypt scratch included.
     struct WorkerGuard {
         worker: Worker,
         inbox: Rc<RefCell<Inbox>>,
-        _handlers: Handlers,
+        _on_message: Closure<dyn FnMut(MessageEvent)>,
+        _on_error: Closure<dyn FnMut(web_sys::Event)>,
     }
 
     fn deliver(inbox: &RefCell<Inbox>, event: WorkerEvent) {
@@ -243,24 +199,15 @@ mod imp {
                     deliver(&inbox, WorkerEvent::Error);
                 })
             };
-            // A reply that cannot be deserialized fires only `messageerror`.
-            let on_message_error = {
-                let inbox = Rc::clone(&inbox);
-                Closure::<dyn FnMut(MessageEvent)>::new(move |_| {
-                    deliver(&inbox, WorkerEvent::Error);
-                })
-            };
             worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
             worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-            worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
+            // A reply that cannot be deserialized fires only `messageerror`.
+            worker.set_onmessageerror(Some(on_error.as_ref().unchecked_ref()));
             Self {
                 worker,
                 inbox,
-                _handlers: Handlers {
-                    message: on_message,
-                    error: on_error,
-                    message_error: on_message_error,
-                },
+                _on_message: on_message,
+                _on_error: on_error,
             }
         }
 
@@ -290,19 +237,6 @@ mod imp {
                 // future would leak them if this did not settle it.
                 let _ = wake.call0(&JsValue::UNDEFINED);
             }
-        }
-    }
-
-    thread_local! {
-        static WARNED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn warn_once(cause: FallbackCause) {
-        if !WARNED.replace(true) {
-            web_sys::console::warn_1(
-                &format!("leptos-nostr-auth: decrypting the ncryptsec on the main thread: {cause}")
-                    .into(),
-            );
         }
     }
 
@@ -356,18 +290,6 @@ mod imp {
         }
     }
 
-    async fn fallback(
-        cause: FallbackCause,
-        ncryptsec: &str,
-        password: &str,
-    ) -> Result<RawKeySession, NostrAuthError> {
-        if cause.warns() {
-            warn_once(cause);
-        }
-        yield_for_paint().await;
-        RawKeySession::decrypt_bare(ncryptsec, password)
-    }
-
     fn spawn(url: &str) -> Option<Worker> {
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
@@ -381,20 +303,14 @@ mod imp {
     ) -> Result<RawKeySession, NostrAuthError> {
         let encrypted = parse_ncryptsec(ncryptsec)?;
         let Some(url) = worker_url else {
-            return fallback(FallbackCause::NoUrl, ncryptsec, password).await;
+            yield_for_paint().await;
+            return RawKeySession::decrypt_bare(ncryptsec, password);
         };
-        let Some(worker) = spawn(url) else {
-            return fallback(FallbackCause::ConstructorThrew, ncryptsec, password).await;
-        };
+        let worker = spawn(url).ok_or(NostrAuthError::NcryptsecWorkerFailed)?;
         let guard = WorkerGuard::new(worker);
-        let ready = match guard.next(READY_TIMEOUT_SECS).await {
-            None => Err(FallbackCause::ReadyTimeout),
-            Some(WorkerEvent::Error) => Err(FallbackCause::LoadError),
-            Some(WorkerEvent::Message(data)) => read_ready(&data),
-        };
-        if let Err(cause) = ready {
-            drop(guard);
-            return fallback(cause, ncryptsec, password).await;
+        match guard.next(READY_TIMEOUT_SECS).await {
+            Some(WorkerEvent::Message(data)) => read_ready(&data)?,
+            Some(WorkerEvent::Error) | None => return Err(NostrAuthError::NcryptsecWorkerFailed),
         }
 
         let payload = Uint8Array::from(encrypted.as_vec().as_slice());
@@ -499,23 +415,20 @@ mod imp {
                 NostrAuthError::InvalidNcryptsec("x".to_owned()),
             ] {
                 let (status, text) = reply_status(&error);
-                let expected = match &error {
-                    NostrAuthError::WrongPassword => ReplyCheck::WrongPassword,
-                    _ => ReplyCheck::Invalid("x".to_owned()),
-                };
-                assert_eq!(check_reply(Some(status.tag()), None, text), expected);
+                let got = check_reply(Some(status.tag()), None, text).map_err(|e| format!("{e:?}"));
+                assert_eq!(got, Err(format!("{error:?}")));
             }
         }
 
         #[test]
-        fn version_mismatch_falls_back() {
+        fn version_mismatch_is_a_worker_failure() {
             for (tag, matches) in [(Some(READY), false), (Some("other"), true), (None, false)] {
-                assert_eq!(
+                assert!(matches!(
                     check_ready(tag, matches),
-                    Err(FallbackCause::VersionMismatch)
-                );
+                    Err(NostrAuthError::NcryptsecWorkerFailed)
+                ));
             }
-            assert_eq!(check_ready(Some(READY), true), Ok(()));
+            assert!(check_ready(Some(READY), true).is_ok());
         }
 
         #[test]
@@ -528,9 +441,12 @@ mod imp {
                 (Some("bogus"), Some(32), Some("t".to_owned())),
                 (None, Some(32), None),
             ] {
-                assert_eq!(check_reply(status, len, text), ReplyCheck::Malformed);
+                assert!(matches!(
+                    check_reply(status, len, text),
+                    Err(NostrAuthError::NcryptsecDecryptAborted)
+                ));
             }
-            assert_eq!(check_reply(key, Some(32), None), ReplyCheck::Key);
+            assert!(check_reply(key, Some(32), None).is_ok());
         }
 
         #[test]
@@ -538,20 +454,6 @@ mod imp {
             assert_eq!(reply_timeout_secs(10), REPLY_BASE_SECS);
             assert_eq!(reply_timeout_secs(16), REPLY_BASE_SECS);
             assert_eq!(reply_timeout_secs(18), 4 * REPLY_BASE_SECS);
-        }
-
-        #[test]
-        fn no_url_is_silent() {
-            assert!(!FallbackCause::NoUrl.warns());
-            for cause in [
-                FallbackCause::ConstructorThrew,
-                FallbackCause::LoadError,
-                FallbackCause::ReadyTimeout,
-                FallbackCause::VersionMismatch,
-            ] {
-                assert!(cause.warns());
-            }
-            assert!(FallbackCause::ReadyTimeout.to_string().contains("10 s"));
         }
     }
 
@@ -565,6 +467,12 @@ mod imp {
         use js_sys::Reflect;
         use nostr::nips::nip19::FromBech32 as _;
         use wasm_bindgen_test::wasm_bindgen_test;
+
+        const PAGE: &str = "globalThis.window = globalThis; \
+            globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
+            globalThis.__raf = []; globalThis.__cancelled = []; \
+            globalThis.requestAnimationFrame = (cb) => globalThis.__raf.push(cb); \
+            globalThis.cancelAnimationFrame = (id) => globalThis.__cancelled.push(id);";
 
         fn zeroed(array: &Uint8Array) -> bool {
             array.to_vec().iter().all(|byte| *byte == 0)
@@ -594,13 +502,7 @@ mod imp {
 
         #[wasm_bindgen_test]
         async fn paint_wait_cancels_the_frame_when_the_timer_wins() {
-            eval(
-                "globalThis.window = globalThis; \
-                 globalThis.Window = class { static [Symbol.hasInstance]() { return true; } }; \
-                 globalThis.__raf = []; globalThis.__cancelled = []; \
-                 globalThis.requestAnimationFrame = (cb) => globalThis.__raf.push(cb); \
-                 globalThis.cancelAnimationFrame = (id) => globalThis.__cancelled.push(id);",
-            );
+            eval(PAGE);
             yield_for_paint().await;
             let cancelled = eval("globalThis.__cancelled.join()");
             assert_eq!(cancelled.as_string().unwrap(), "1");
@@ -645,34 +547,28 @@ mod imp {
                     Err(NostrAuthError::NcryptsecDecryptAborted)
                 ));
             }
-            assert_eq!(
-                read_ready(&eval(&format!("[\"{READY}\", 2]"))),
-                Err(FallbackCause::VersionMismatch)
-            );
-            assert_eq!(
-                read_ready(&eval("[\"other\", 1]")),
-                Err(FallbackCause::VersionMismatch)
-            );
-            assert_eq!(read_ready(&eval(&format!("[\"{READY}\", 1]"))), Ok(()));
+            for code in [format!("[\"{READY}\", 2]"), "[\"other\", 1]".to_owned()] {
+                assert!(matches!(
+                    read_ready(&eval(&code)),
+                    Err(NostrAuthError::NcryptsecWorkerFailed)
+                ));
+            }
+            assert!(read_ready(&eval(&format!("[\"{READY}\", 1]"))).is_ok());
         }
 
         #[wasm_bindgen_test]
-        async fn falls_back_without_worker() {
-            assert!(!Reflect::has(&js_sys::global(), &"Worker".into()).unwrap());
+        async fn no_url_decrypts_on_the_main_thread() {
+            eval(PAGE);
             let key = cheap_key_bech32();
-            let session = RawKeySession::from_ncryptsec_off_thread(
-                &key,
-                "pw",
-                Some("/nostr-auth-worker_loader.js"),
-            )
-            .await
-            .unwrap();
+            let session = RawKeySession::from_ncryptsec_off_thread(&key, "pw", None)
+                .await
+                .unwrap();
             assert_eq!(session.public_key.to_hex(), cheap_pubkey());
             assert_eq!(session.ncryptsec(), Some(key.as_str()));
         }
 
         #[wasm_bindgen_test]
-        async fn constructor_throw_falls_back_after_cap_check() {
+        async fn a_worker_that_cannot_start_never_decrypts_on_the_main_thread() {
             eval(
                 "globalThis.__nw = 0; globalThis.Worker = function () { globalThis.__nw++; throw new Error('no'); }",
             );
@@ -684,9 +580,7 @@ mod imp {
             eval("delete globalThis.Worker; delete globalThis.__nw");
             assert!(matches!(over, Err(NostrAuthError::InvalidNcryptsec(_))));
             assert_eq!(after_over, Some(0.0));
-            let cheap = cheap.unwrap();
-            assert_eq!(cheap.public_key.to_hex(), cheap_pubkey());
-            assert_eq!(cheap.ncryptsec(), Some(key.as_str()));
+            assert!(matches!(cheap, Err(NostrAuthError::NcryptsecWorkerFailed)));
             assert_eq!(after_cheap, Some(1.0));
         }
 

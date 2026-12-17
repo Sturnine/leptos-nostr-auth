@@ -263,8 +263,8 @@ fn deliver(
 /// saved ncryptsec in a field. A bunker URI stays after a
 /// failed login, in clear text with any secret, until the user leaves the step, unless it is
 /// [`NostrAuthError::InvalidBunkerUri`], which empties it. An ncryptsec string stays after
-/// [`NostrAuthError::WrongPassword`] and [`NostrAuthError::NcryptsecDecryptAborted`], and empties on
-/// [`NostrAuthError::InvalidNcryptsec`].
+/// [`NostrAuthError::WrongPassword`], [`NostrAuthError::NcryptsecWorkerFailed`] and
+/// [`NostrAuthError::NcryptsecDecryptAborted`], and empties on [`NostrAuthError::InvalidNcryptsec`].
 #[expect(
     clippy::too_many_lines,
     reason = "one component body wires every login step"
