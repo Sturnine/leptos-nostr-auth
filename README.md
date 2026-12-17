@@ -502,8 +502,8 @@ encrypted payload and the decrypted key cross to and from the worker only as tra
 buffers. The worker zero-fills the inputs it receives, the main thread zero-fills the returned
 key, and the outgoing buffers are detached by the transfer (zero-filled only if posting fails).
 
-Not wiped: browser strings (the input's DOM value, `event.target.value`, the credential's
-`ArrayBuffer`), `prop:value` clones, the passkey hash state, scrypt's buffers (one allows cheap
+Not wiped: browser strings (the input's DOM value, the credential's
+`ArrayBuffer`), the passkey hash state, scrypt's buffers (one allows cheap
 password guessing from a memory read), the worker's memory (scrypt's buffers and its key copies:
 released when the worker is terminated, not wiped), copies the compiler made, the bunker one-time
 secret inside `nostr`'s parser, the bunker pairing key's hex strings and localStorage copy, NIP-44

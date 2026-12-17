@@ -56,6 +56,7 @@ web-sys = { version = "0.3", features = [
   "WebSocket",
   "MessageEvent",
   "ErrorEvent",
+  "HtmlInputElement",
   "BinaryType",
   "Location",
   "KeyboardEvent",
@@ -73,6 +74,7 @@ base64     = { version = "0.23", features = ["alloc"] }
 
 thiserror = "2"
 
+tracing = { version = "0.1", default-features = false }
 
 # Makes non-Send types (Rc, web-sys objects) usable in Leptos signals on WASM.
 # Safe because WASM is single-threaded; SendWrapper panics on cross-thread access.
