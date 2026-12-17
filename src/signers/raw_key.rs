@@ -215,18 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn ncryptsec_over_cost_cap() {
-        let mut bytes = EncryptedSecretKey::from_bech32(CRYPTSEC).unwrap().as_vec();
-        *bytes.get_mut(1).unwrap() = EncryptedSecretKey::MAX_LOG_N + 1;
-        let over = EncryptedSecretKey::from_slice(&bytes)
-            .unwrap()
-            .to_bech32()
-            .unwrap();
-        let r = RawKeySession::from_ncryptsec(&over, "nostr");
-        assert!(matches!(r, Err(NostrAuthError::InvalidNcryptsec(_))));
-    }
-
-    #[test]
     fn ncryptsec_cost_cap_message() {
         let over = EncryptedSecretKey::from_slice(&over_cap())
             .unwrap()

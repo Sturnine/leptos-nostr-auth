@@ -542,11 +542,13 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
-    async fn sync_throw_object_is_not_dumped() {
+    async fn thrown_and_rejected_objects_are_not_dumped() {
         let (keys, h) = session();
         for body in [
             "throw { SENTINEL: 'SENTINEL' };",
             "throw { get message() { throw 1; }, SENTINEL: 'SENTINEL' };",
+            "return Promise.reject({ SENTINEL: 'SENTINEL' });",
+            "return Promise.reject({ get message() { throw 1; } });",
         ] {
             sign_shim(body);
             assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
@@ -602,8 +604,6 @@ mod wasm_tests {
         let want = signed_json(&keys);
         sign_shim(&format!("return {want};"));
         assert_eq!(h.sign_event(&request(&keys)).await.unwrap(), want);
-        sign_shim("return undefined;");
-        assert_signing_failed(h.sign_event(&request(&keys)).await, INVALID);
     }
 
     #[wasm_bindgen_test]
@@ -635,27 +635,19 @@ mod wasm_tests {
             sign_shim(body);
             assert_signing_failed(h.sign_event(&request(&keys)).await, INVALID);
         }
-        sign_shim("return Promise.reject({ get message() { throw 1; } });");
-        assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
     }
 
     #[wasm_bindgen_test]
-    async fn empty_and_null_direct() {
+    async fn null_and_undefined_results_are_invalid() {
         let (keys, h) = session();
         for body in [
+            "return undefined;",
             "return Promise.resolve(undefined);",
             "return Promise.resolve(null);",
         ] {
             sign_shim(body);
             assert_signing_failed(h.sign_event(&request(&keys)).await, INVALID);
         }
-    }
-
-    #[wasm_bindgen_test]
-    async fn rejection_object_is_not_dumped() {
-        let (keys, h) = session();
-        sign_shim("return Promise.reject({ SENTINEL: 'SENTINEL' });");
-        assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
     }
 
     #[wasm_bindgen_test]
@@ -918,24 +910,6 @@ mod wasm_tests {
         let out = auth.sign_event_async(input.clone()).await.unwrap();
         assert_fields_equal(&input, &out);
         assert_eq!(out.id, signed.id);
-    }
-
-    #[wasm_bindgen_test]
-    async fn null_and_undefined_results_are_typed() {
-        use crate::signers::signer_traits::tests::unsigned;
-        use nostr::event::AsyncSignEvent;
-        let (keys, auth) = extension();
-        for value in ["null", "undefined"] {
-            js_sys::eval(&format!(
-                "globalThis.window = {{ nostr: {{ signEvent: async () => {value} }} }};"
-            ))
-            .unwrap();
-            let r = auth.sign_event_async(unsigned(keys.public_key())).await;
-            assert!(matches!(
-                r,
-                Err(crate::types::NostrAuthError::SigningFailed(_))
-            ));
-        }
     }
 
     #[wasm_bindgen_test]
