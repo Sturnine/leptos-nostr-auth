@@ -6,13 +6,11 @@
     clippy::empty_enums,
     reason = "#[component] derives TypedBuilder, which emits uninhabited marker enums beside the props"
 )]
-use codee::string::JsonSerdeCodec;
 use futures::future::{AbortHandle, Abortable};
 use leptos::context::Provider;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_use_event_listener::use_event_listener;
-use leptos_use_storage::{UseStorageError, UseStorageOptions, use_local_storage_with_options};
 use leptos_use_window::use_window;
 
 use crate::modal::{Attempt, NostrAuthModal, ProviderLink};
@@ -20,7 +18,8 @@ use crate::platform::{effective_rp_id, page_has_been_active, prompt_allowed};
 use crate::storage::{
     LoginStorageAction, NcryptsecId, RestorePlan, awaited_session, begin_passkey_restore,
     initial_restoring, is_logout_storage_event, is_ncryptsec_of, locked_session_of,
-    login_storage_action, restore_lands, restore_plan, restore_session,
+    login_storage_action, read_session, remove_session, restore_lands, restore_plan,
+    restore_session, write_session,
 };
 use crate::types::{
     AuthResult, LockedSession, NostrAuthConfig, NostrAuthError, PersistedSession, npub_or_hex,
@@ -58,9 +57,7 @@ pub struct NostrAuthContext {
     /// `persist_session` is on. Use it with `is_authenticated` to offer a "forget saved session"
     /// control that calls `logout`.
     ///
-    /// False on the first hydrated render. After a login whose write failed, with nothing
-    /// restorable stored, it reads true with nothing saved until logout, reload or a refetch from
-    /// another tab's change.
+    /// False on the first hydrated render.
     pub has_saved_session: Signal<bool>,
     /// The saved passkey or ncryptsec that `show_login` unlocks, and whose key it is. `Some` only
     /// when nobody is logged in, no restore is running, and the method is allowed and can open.
@@ -239,26 +236,19 @@ pub fn NostrAuthProvider(
 
     let (auth, set_auth) = signal(None::<AuthResult>);
     let (show_modal, set_show_modal) = signal(false);
-    let (write_failures, set_write_failures) = signal(0_u32);
 
-    let (stored_session, set_stored_session, delete_stored_session) =
-        use_local_storage_with_options::<Option<PersistedSession>, JsonSerdeCodec>(
-            cfg.with_value(|c| c.storage_key.clone()),
-            UseStorageOptions::default().on_error(move |e| {
-                if matches!(e, UseStorageError::SetItemFailed(_)) {
-                    set_write_failures.update(|n| *n = n.wrapping_add(1));
-                }
-            }),
-        );
+    let (stored_session, set_stored_session) =
+        signal(cfg.with_value(|c| read_session(&c.storage_key)));
+    let delete_stored_session = move || {
+        cfg.with_value(|c| remove_session(&c.storage_key));
+        set_stored_session.set(None);
+    };
 
     let hydrating = Owner::current_shared_context().is_some_and(|sc| sc.during_hydration());
-    let setup_plan = cfg.with_value(|c| {
-        restore_plan(
-            c.persist_session,
-            stored_session.get_untracked().as_ref(),
-            &c.allowed_methods,
-        )
-    });
+    let plan_for = move |session: Option<&PersistedSession>| {
+        cfg.with_value(|c| restore_plan(c.persist_session, session, &c.allowed_methods))
+    };
+    let setup_plan = stored_session.with_untracked(|s| plan_for(s.as_ref()));
     let (restoring, set_restoring) = signal(initial_restoring(hydrating, setup_plan));
     let (settled, set_settled) = signal(!hydrating);
     let (restore_error, set_restore_error) = signal(None::<NostrAuthError>);
@@ -267,8 +257,6 @@ pub fn NostrAuthProvider(
 
     let attempt = Attempt::new();
     let restore_handle = StoredValue::new(None::<AbortHandle>);
-    // The pubkey of a login whose failed write must delete what it could not replace.
-    let clear_on_write_failure = StoredValue::new(None::<String>);
 
     on_cleanup(move || {
         restore_handle.with_value(|handle| {
@@ -287,17 +275,23 @@ pub fn NostrAuthProvider(
         set_restoring.set(false);
         set_restore_error.set(None);
         set_refused.set(None);
-        clear_on_write_failure.set_value(None);
     };
 
     let _ = use_event_listener(use_window(), leptos::ev::storage, move |ev| {
+        let key = ev.key();
+        if cfg.with_value(|c| key.as_ref().is_none_or(|key| *key == c.storage_key)) {
+            let fetched = cfg.with_value(|c| read_session(&c.storage_key));
+            if stored_session.with_untracked(|stored| *stored != fetched) {
+                set_stored_session.set(fetched);
+            }
+        }
         let local = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
         let is_local_area = local.is_some() && ev.storage_area() == local;
         let logged_out = cfg.with_value(|c| {
             is_logout_storage_event(
                 c.persist_session,
                 is_local_area,
-                ev.key().as_deref(),
+                key.as_deref(),
                 ev.new_value().as_deref(),
                 &c.storage_key,
             )
@@ -311,29 +305,8 @@ pub fn NostrAuthProvider(
         }
     });
 
-    // `immediate = false`: a load's own rewrite can fail before this subscribes, and must not count.
-    Effect::watch(
-        move || write_failures.get(),
-        {
-            let delete = delete_stored_session.clone();
-            move |_, _, _| {
-                let armed = clear_on_write_failure
-                    .try_update_value(Option::take)
-                    .flatten();
-                if let Some(pubkey) = armed
-                    && stored_session
-                        .get_untracked()
-                        .is_some_and(|s| s.public_key_hex == pubkey)
-                {
-                    delete();
-                }
-            }
-        },
-        false,
-    );
-
     let land_restore = move |result: Result<AuthResult, NostrAuthError>| {
-        let landed = restore_lands(stored_session.get_untracked().as_ref(), &result);
+        let landed = stored_session.with_untracked(|s| restore_lands(s.as_ref(), &result));
         match result {
             Ok(result) => {
                 if landed {
@@ -356,16 +329,11 @@ pub fn NostrAuthProvider(
 
     // Reads storage afresh, because a logout during the consumer's first render runs before this.
     // get_untracked() avoids re-running when a login saves the session.
+                let timeout = cfg.with_value(|c| c.bunker_timeout_secs);
     Effect::new(move |_| {
         set_settled.set(true);
         let session = stored_session.get_untracked();
-        let (plan, timeout) = cfg.with_value(|c| {
-            (
-                restore_plan(c.persist_session, session.as_ref(), &c.allowed_methods),
-                c.bunker_timeout_secs,
-            )
-        });
-        match (plan, session) {
+        match (plan_for(session.as_ref()), session) {
             (RestorePlan::Restore, Some(session)) => {
                 let (handle, registration) = AbortHandle::new_pair();
                 restore_handle.set_value(Some(handle));
@@ -402,11 +370,10 @@ pub fn NostrAuthProvider(
             && !restoring.get_untracked()
             && auth.with_untracked(Option::is_none)
             && prompt_allowed(page_has_been_active());
-        let session = stored_session.get_untracked().filter(|session| {
-            may_prompt
-                && cfg.with_value(|c| {
-                    restore_plan(c.persist_session, Some(session), &c.allowed_methods)
-                }) == RestorePlan::AwaitClick
+        let session = stored_session.with_untracked(|s| {
+            s.as_ref()
+                .filter(|session| may_prompt && plan_for(Some(*session)) == RestorePlan::AwaitClick)
+                .cloned()
         });
         let Some(session) = session else {
             set_show_modal.set(true);
@@ -459,15 +426,12 @@ pub fn NostrAuthProvider(
     })
     .into();
 
-    let logout = Callback::new({
-        let delete = delete_stored_session.clone();
-        move |(): ()| {
-            attempt.cancel();
-            set_show_modal.set(false);
-            cancel_restore();
-            delete();
-            replace_auth(auth, set_auth, None);
-        }
+    let logout = Callback::new(move |(): ()| {
+        attempt.cancel();
+        set_show_modal.set(false);
+        cancel_restore();
+        delete_stored_session();
+        replace_auth(auth, set_auth, None);
     });
 
     provide_context(NostrAuthContext {
@@ -485,22 +449,22 @@ pub fn NostrAuthProvider(
 
     let on_auth_callback = Callback::new(move |result: AuthResult| {
         cancel_restore();
-        let action = login_storage_action(
-            cfg.with_value(|c| c.persist_session),
-            stored_session.get_untracked().as_ref(),
-            &result.public_key(),
-            result.to_persisted_session(),
-        );
+        let next = result.to_persisted_session();
+        let action = stored_session.with_untracked(|s| {
+            let persist = cfg.with_value(|c| c.persist_session);
+            login_storage_action(persist, s.as_ref(), &result.public_key(), next)
+        });
         match action {
             LoginStorageAction::Keep => {}
             LoginStorageAction::Overwrite {
                 session,
                 clear_on_failure,
             } => {
-                if clear_on_failure {
-                    clear_on_write_failure.set_value(Some(session.public_key_hex.clone()));
+                if cfg.with_value(|c| write_session(&c.storage_key, &session)) {
+                    set_stored_session.set(Some(session));
+                } else if clear_on_failure {
+                    delete_stored_session();
                 }
-                set_stored_session.set(Some(session));
             }
             LoginStorageAction::Clear => delete_stored_session(),
         }
@@ -523,7 +487,7 @@ pub fn NostrAuthProvider(
         attempt,
         is_authenticated,
         locked: locked_session,
-        saved: stored_session,
+        saved: stored_session.into(),
         refuse_saved,
     };
 
@@ -546,7 +510,6 @@ pub fn NostrAuthProvider(
 mod tests {
     use super::*;
     use crate::types::PersistedMethod;
-    use codee::{Decoder, Encoder};
 
     const READ_ONLY_JSON: &str = r#"{"public_key_hex":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","method":"ReadOnly","bunker_uri":null,"bunker_client_secret_hex":null,"passkey_credential_id":null}"#;
     const BUNKER_JSON: &str = r#"{"public_key_hex":"aa","method":"Bunker","bunker_uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","bunker_client_secret_hex":"cc","passkey_credential_id":null}"#;
@@ -589,7 +552,7 @@ mod tests {
 
     #[test]
     fn persisted_session_json_format() {
-        let enc = |s| JsonSerdeCodec::encode(&Some(s)).unwrap();
+        let enc = |s| serde_json::to_string(&s).unwrap();
         assert_eq!(enc(read_only()), READ_ONLY_JSON);
         assert_eq!(enc(bunker()), BUNKER_JSON);
         assert_eq!(enc(ncryptsec()), NCRYPTSEC_JSON);
@@ -598,9 +561,7 @@ mod tests {
     #[test]
     fn baseline_session_restores() {
         const BASELINE: &str = r#"{"public_key_hex":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","method":"ReadOnly","bunker_uri":null,"bunker_client_secret_hex":null,"passkey_credential_id":null}"#;
-        let dec = <JsonSerdeCodec as Decoder<Option<PersistedSession>>>::decode(BASELINE)
-            .unwrap()
-            .unwrap();
+        let dec = serde_json::from_str::<PersistedSession>(BASELINE).unwrap();
         assert_eq!(BASELINE, READ_ONLY_JSON);
         let restored = crate::storage::tests::first_poll(restore_session(&dec, 1));
         assert!(matches!(restored, Some(Ok(AuthResult::ReadOnly(_)))));
@@ -608,10 +569,10 @@ mod tests {
 
     #[test]
     fn persisted_session_decodes_stored_literal() {
-        let dec = |s| <JsonSerdeCodec as Decoder<Option<PersistedSession>>>::decode(s).unwrap();
-        assert_eq!(dec(READ_ONLY_JSON), Some(read_only()));
-        assert_eq!(dec(BUNKER_JSON), Some(bunker()));
-        assert_eq!(dec(NCRYPTSEC_JSON), Some(ncryptsec()));
+        let dec = |s| serde_json::from_str::<PersistedSession>(s).unwrap();
+        assert_eq!(dec(READ_ONLY_JSON), read_only());
+        assert_eq!(dec(BUNKER_JSON), bunker());
+        assert_eq!(dec(NCRYPTSEC_JSON), ncryptsec());
     }
 }
 
@@ -621,7 +582,6 @@ mod stale_restore {
     use super::*;
     use crate::signers::test_ws::tick;
     use crate::types::PersistedMethod;
-    use codee::Encoder as _;
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -629,14 +589,14 @@ mod stale_restore {
     const OTHER: &str = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
     fn stored(pk: &str) -> String {
-        JsonSerdeCodec::encode(&Some(PersistedSession {
+        serde_json::to_string(&PersistedSession {
             public_key_hex: pk.to_owned(),
             method: PersistedMethod::Extension,
             bunker_uri: None,
             bunker_client_secret_hex: None,
             passkey_credential_id: None,
             ncryptsec: None,
-        }))
+        })
         .unwrap()
     }
 

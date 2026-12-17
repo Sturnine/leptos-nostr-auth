@@ -170,7 +170,7 @@ impl AuthResult {
         self.login_method().name()
     }
 
-    const fn login_method(&self) -> LoginMethod {
+    pub(crate) const fn login_method(&self) -> LoginMethod {
         match self {
             Self::Extension(_) => LoginMethod::Extension,
             Self::Bunker(_) => LoginMethod::Bunker,
