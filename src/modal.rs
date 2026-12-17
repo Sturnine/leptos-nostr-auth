@@ -1117,7 +1117,7 @@ const fn clears_ncryptsec(e: &NostrAuthError) -> bool {
     matches!(e, NostrAuthError::InvalidNcryptsec(_))
 }
 
-const BUSY_COPY: &str = "Unlocking your key, this takes a few seconds";
+const BUSY_COPY: &str = "Unlocking your key, this can take up to a minute";
 
 #[component]
 fn SubmitButton(
