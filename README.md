@@ -548,6 +548,9 @@ Run inside `nix develop`, then open `http://localhost:3000`:
   URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
 - The crate no longer writes to the console. A passkey ceremony's error goes to `tracing`, and a
   failed restore is in `restore_error` as before.
+- A saved session is read from storage when a login or a restore lands, not from a copy made at
+  mount, so two providers sharing a storage key no longer act on a stale value. The stored record
+  is no longer rewritten on load.
 
 ## Upgrading from 0.3
 
