@@ -1390,19 +1390,18 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bitcoin_hashes 1.2.0",
- "codee",
  "futures",
  "getrandom 0.4.4",
  "js-sys",
  "leptos",
  "leptos-use-event-listener",
- "leptos-use-storage",
  "leptos-use-window",
  "nostr",
  "send_wrapper",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1473,16 +1472,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leptos-use-maybe-rw-signal"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff6f223108aa2e3339ecd3359c5375673eac3afde508739e163e79fb9e267499"
-dependencies = [
- "leptos",
- "leptos-use-sync-signal",
-]
-
-[[package]]
 name = "leptos-use-now"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1494,52 +1483,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "leptos-use-rw-signal"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f034093cf7cb8cdebe5024cb5dd843e1d9195a419f085070ba3439fded2bec8b"
-dependencies = [
- "leptos",
-]
-
-[[package]]
-name = "leptos-use-storage"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8445ee1e70ac5f4fbf60c8a4ca166170d213dc9bc1c159d40103e99542b4c70"
-dependencies = [
- "codee",
- "leptos",
- "leptos-use-event-listener",
- "leptos-use-filters",
- "leptos-use-maybe-rw-signal",
- "leptos-use-watch-with-options",
- "leptos-use-window",
- "send_wrapper",
- "sendwrap-fn",
- "thiserror 2.0.21",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "leptos-use-supported"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "401de4cd9f81b0c5edb149e58c109a2e23ba001a58b73e04378236b40de3933c"
 dependencies = [
  "leptos",
-]
-
-[[package]]
-name = "leptos-use-sync-signal"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7727c56b98f1f69063cfa57fc9fdafc335e17da3370939c917e2e1671e72e4e2"
-dependencies = [
- "default-struct-builder",
- "leptos",
- "leptos-use-rw-signal",
 ]
 
 [[package]]

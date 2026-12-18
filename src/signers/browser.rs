@@ -116,14 +116,6 @@ pub(super) fn set(obj: &Object, key: &str, val: &JsValue) {
     Reflect::set(obj, &key.into(), val).unwrap();
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "Reflect::set only fails on frozen targets; callers pass fresh plain objects"
-)]
-pub(super) fn set_str(obj: &Object, key: &str, val: &str) {
-    Reflect::set(obj, &key.into(), &JsValue::from_str(val)).unwrap();
-}
-
 #[cfg(test)]
 #[cfg(target_arch = "wasm32")]
 #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]

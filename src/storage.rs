@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use nostr::key::PublicKey;
+use zeroize::Zeroizing;
 
 use crate::signers::{
     BunkerSession, Nip07Handle, PasskeySession, PendingPasskey, RawKeySession, ReadOnlyHandle,
@@ -81,6 +82,33 @@ pub fn login_storage_action(
     }
 }
 
+fn local_storage() -> Option<web_sys::Storage> {
+    if cfg!(feature = "ssr") {
+        return None;
+    }
+    web_sys::window()?.local_storage().ok()?
+}
+
+/// Undecodable JSON reads as nothing stored.
+pub fn read_session(key: &str) -> Option<PersistedSession> {
+    let json = Zeroizing::new(local_storage()?.get_item(key).ok()??);
+    serde_json::from_str(&json).ok()
+}
+
+/// Whether the write succeeded. A failed one leaves what was stored.
+pub fn write_session(key: &str, session: &PersistedSession) -> bool {
+    let Ok(json) = serde_json::to_string(session).map(Zeroizing::new) else {
+        return false;
+    };
+    local_storage().is_some_and(|storage| storage.set_item(key, &json).is_ok())
+}
+
+pub fn remove_session(key: &str) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.remove_item(key);
+    }
+}
+
 pub fn is_logout_storage_event(
     persist: bool,
     is_local_area: bool,
@@ -91,8 +119,7 @@ pub fn is_logout_storage_event(
     if !persist || !is_local_area {
         return false;
     }
-    // `key == None` must not consult `stored_session`: upstream's listener runs first, and the
-    // microtask checkpoint between listeners of a real storage event has already refetched it.
+    // `key == None` must not consult the stored session, which the caller has already refetched.
     event_key.is_none_or(|key| key == storage_key && new_value.is_none())
 }
 
@@ -290,9 +317,7 @@ pub fn restore_lands(
 pub fn restore_is_current(stored: Option<&PersistedSession>, restored: &AuthResult) -> bool {
     stored.is_some_and(|s| {
         public_key_from_hex(&s.public_key_hex).is_ok_and(|pk| pk == restored.public_key())
-            && restored
-                .to_persisted_session()
-                .is_some_and(|p| p.method == s.method)
+            && restored.login_method() == s.method.login_method()
     })
 }
 
@@ -304,8 +329,6 @@ pub fn restore_is_current(stored: Option<&PersistedSession>, restored: &AuthResu
 )]
 pub mod tests {
     use super::*;
-    use codee::Decoder;
-    use codee::string::JsonSerdeCodec;
     use core::future::Future;
     use core::pin::pin;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -649,9 +672,7 @@ pub mod tests {
 
     #[test]
     fn undecodable_json_is_an_error() {
-        assert!(
-            <JsonSerdeCodec as Decoder<Option<PersistedSession>>>::decode("not json{").is_err()
-        );
+        assert!(serde_json::from_str::<PersistedSession>("not json{").is_err());
     }
 
     #[test]
@@ -1381,5 +1402,58 @@ mod tampered_bunker {
             err.to_string(),
             "Signing failed: signer returned an invalid event"
         );
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+mod session_storage {
+    use super::*;
+    use crate::signers::ReadOnlyHandle;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    const KEY: &str = "k";
+
+    fn read_only(pk: &str) -> PersistedSession {
+        AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: PublicKey::from_hex(pk).unwrap(),
+        })
+        .to_persisted_session()
+        .unwrap()
+    }
+
+    #[wasm_bindgen_test]
+    fn a_refused_write_is_reported_and_keeps_what_was_stored() {
+        crate::signers::test_ws::install();
+        js_sys::eval(
+            "globalThis.__items = new Map(); globalThis.__full = false;
+            Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+              getItem: (k) => __items.has(k) ? __items.get(k) : null,
+              setItem: (k, v) => { if (__full) throw new Error('quota'); __items.set(k, String(v)); },
+              removeItem: (k) => { __items.delete(k); },
+            } });",
+        )
+        .unwrap();
+        let first = read_only("82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2");
+        let second = read_only("4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa");
+        let before = read_session(KEY);
+        let written = write_session(KEY, &first);
+        js_sys::eval("__full = true").unwrap();
+        let refused = !write_session(KEY, &second);
+        let kept = read_session(KEY);
+        remove_session(KEY);
+        let removed = read_session(KEY);
+        js_sys::eval("__items.set('k', 'not json{')").unwrap();
+        let undecodable = read_session(KEY);
+        js_sys::eval(
+            "delete globalThis.localStorage; delete globalThis.__items; delete globalThis.__full;",
+        )
+        .unwrap();
+        let unavailable = !write_session(KEY, &first);
+        assert_eq!(before, None);
+        assert!(written && refused && unavailable);
+        assert_eq!(kept, Some(first));
+        assert_eq!(removed, None);
+        assert_eq!(undecodable, None);
     }
 }

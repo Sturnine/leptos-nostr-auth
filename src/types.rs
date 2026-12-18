@@ -170,7 +170,7 @@ impl AuthResult {
         self.login_method().name()
     }
 
-    const fn login_method(&self) -> LoginMethod {
+    pub(crate) const fn login_method(&self) -> LoginMethod {
         match self {
             Self::Extension(_) => LoginMethod::Extension,
             Self::Bunker(_) => LoginMethod::Bunker,
@@ -449,8 +449,8 @@ pub struct NostrAuthConfig {
     /// `/nostr-auth-worker_loader.js`, started as a module worker.
     ///
     /// With `None`, ncryptsec decrypts on the main thread and the page freezes while it runs. A
-    /// configured worker that fails to start falls back to the same path and logs one
-    /// `console.warn`. The README explains how to build and serve the worker script.
+    /// configured worker that does not start is [`NostrAuthError::NcryptsecWorkerFailed`], never a
+    /// main-thread decrypt. The README explains how to build and serve the worker script.
     pub ncryptsec_worker_url: Option<String>,
     /// NIP-46 permissions requested from the signer when pairing, as the comma-separated `perms`
     /// parameter of `connect` (default: `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"`).
@@ -552,6 +552,11 @@ pub enum NostrAuthError {
     /// The password supplied for ncryptsec decryption was incorrect.
     #[error("Wrong password for ncryptsec")]
     WrongPassword,
+    /// The configured ncryptsec worker did not start: its script failed to load, was not ready within
+    /// 60 s, or is from another version. Nothing was sent to it, and nothing was decrypted on the main
+    /// thread.
+    #[error("Couldn't start the decrypt worker. Retry")]
+    NcryptsecWorkerFailed,
     /// The ncryptsec worker stopped, or sent a reply this version cannot read, after it received
     /// the request.
     ///

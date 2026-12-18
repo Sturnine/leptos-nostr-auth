@@ -144,7 +144,7 @@ mod imp {
     use zeroize::Zeroizing;
 
     use super::PasskeySession;
-    use crate::signers::browser::{js_err_msg, random_bytes, set, set_str};
+    use crate::signers::browser::{js_err_msg, random_bytes, set};
     use crate::types::NostrAuthError;
 
     /// The raw UTF-8 bytes of `"nostr-key-v1"`, not hashed here: the WebAuthn client hashes them with
@@ -217,8 +217,9 @@ mod imp {
 
     async fn await_credential(credential: JsFuture) -> Result<JsValue, NostrAuthError> {
         credential.await.map_err(|e| {
-            web_sys::console::error_1(&e);
-            NostrAuthError::PasskeyFailed(js_err_msg(&e))
+            let message = js_err_msg(&e);
+            tracing::error!(%message, "passkey ceremony failed");
+            NostrAuthError::PasskeyFailed(message)
         })
     }
 
@@ -247,38 +248,35 @@ mod imp {
         let pk_opts = Object::new();
 
         let rp = Object::new();
-        set_str(&rp, "id", rp_id);
-        set_str(&rp, "name", rp_name);
+        set(&rp, "id", &rp_id.into());
+        set(&rp, "name", &rp_name.into());
         set(&pk_opts, "rp", &rp);
 
         let user = Object::new();
-        Reflect::set(&user, &"id".into(), &user_id_u8)
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
-        set_str(&user, "name", "nostr");
-        set_str(&user, "displayName", "Nostr Identity");
+        set(&user, "id", &user_id_u8);
+        set(&user, "name", &"nostr".into());
+        set(&user, "displayName", &"Nostr Identity".into());
         set(&pk_opts, "user", &user);
 
         let challenge = Uint8Array::from(random_bytes(32).as_slice());
         set(&pk_opts, "challenge", &challenge);
 
         let param = Object::new();
-        set_str(&param, "type", "public-key");
-        Reflect::set(&param, &"alg".into(), &(-7_i32).into())
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+        set(&param, "type", &"public-key".into());
+        set(&param, "alg", &(-7_i32).into());
         let params = Array::of1(&param);
         set(&pk_opts, "pubKeyCredParams", &params);
 
         let auth_sel = Object::new();
-        set_str(&auth_sel, "residentKey", "required");
-        set_str(&auth_sel, "userVerification", "required");
+        set(&auth_sel, "residentKey", &"required".into());
+        set(&auth_sel, "userVerification", &"required".into());
         set(&pk_opts, "authenticatorSelection", &auth_sel);
 
         let extensions = Object::new();
         let prf = Object::new();
         let prf_eval = Object::new();
         let salt_u8 = Uint8Array::from(PRF_SALT);
-        Reflect::set(&prf_eval, &"first".into(), &salt_u8)
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+        set(&prf_eval, "first", &salt_u8);
         set(&prf, "eval", &prf_eval);
         set(&extensions, "prf", &prf);
         set(&pk_opts, "extensions", &extensions);
@@ -308,21 +306,20 @@ mod imp {
 
         let challenge = Uint8Array::from(random_bytes(32).as_slice());
         set(&pk_opts, "challenge", &challenge);
-        set_str(&pk_opts, "rpId", rp_id);
-        set_str(&pk_opts, "userVerification", "required");
+        set(&pk_opts, "rpId", &rp_id.into());
+        set(&pk_opts, "userVerification", &"required".into());
 
         let extensions = Object::new();
         let prf = Object::new();
 
         let prf_eval = Object::new();
         let salt_u8 = Uint8Array::from(PRF_SALT);
-        Reflect::set(&prf_eval, &"first".into(), &salt_u8)
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+        set(&prf_eval, "first", &salt_u8);
         set(&prf, "eval", &prf_eval);
 
         if let Some(credential_id) = credential_id {
             let cred_descriptor = Object::new();
-            set_str(&cred_descriptor, "type", "public-key");
+            set(&cred_descriptor, "type", &"public-key".into());
             let cred_id_u8 = Uint8Array::from(credential_id);
             set(&cred_descriptor, "id", &cred_id_u8);
             let allow_creds = Array::of1(&cred_descriptor);
@@ -333,10 +330,8 @@ mod imp {
             let eval_by_cred = Object::new();
             let prf_eval_ebc = Object::new();
             let salt_u8_ebc = Uint8Array::from(PRF_SALT);
-            Reflect::set(&prf_eval_ebc, &"first".into(), &salt_u8_ebc)
-                .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
-            Reflect::set(&eval_by_cred, &cred_id_b64.into(), &prf_eval_ebc)
-                .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+            set(&prf_eval_ebc, "first", &salt_u8_ebc);
+            set(&eval_by_cred, &cred_id_b64, &prf_eval_ebc);
             set(&prf, "evalByCredential", &eval_by_cred);
         }
 
@@ -387,30 +382,23 @@ mod imp {
             return Ok(PrfOutcome::Unavailable);
         };
 
-        if results.is_undefined() || results.is_null() {
-            let enabled =
-                Reflect::get(&prf, &"enabled".into()).is_ok_and(|v| v.as_bool() == Some(true));
-            return Ok(if enabled {
+        let without_output = || {
+            if Reflect::get(&prf, &"enabled".into()).is_ok_and(|v| v.as_bool() == Some(true)) {
                 PrfOutcome::EnabledWithoutOutput
             } else {
                 PrfOutcome::Unavailable
-            });
+            }
+        };
+
+        if results.is_undefined() || results.is_null() {
+            return Ok(without_output());
         }
 
         let first = Reflect::get(&results, &"first".into()).map_err(|e| {
             NostrAuthError::PasskeyFailed(format!("no PRF first output: {}", js_err_msg(&e)))
         })?;
 
-        let Some(bytes) = take_secret_bytes(&first) else {
-            let enabled =
-                Reflect::get(&prf, &"enabled".into()).is_ok_and(|v| v.as_bool() == Some(true));
-            return Ok(if enabled {
-                PrfOutcome::EnabledWithoutOutput
-            } else {
-                PrfOutcome::Unavailable
-            });
-        };
-        Ok(PrfOutcome::Output(bytes))
+        Ok(take_secret_bytes(&first).map_or_else(without_output, PrfOutcome::Output))
     }
 
     /// Tags, not `instanceof`, which fails for buffers from another realm. The tag check gates

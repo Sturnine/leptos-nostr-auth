@@ -7,13 +7,14 @@
     reason = "#[component] derives TypedBuilder, which emits uninhabited marker enums beside the props"
 )]
 use futures::future::{AbortHandle, Abortable};
+use leptos::html::Input;
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_use_event_listener::use_event_listener;
 use leptos_use_window::use_window;
 use nostr::key::PublicKey;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::platform::{Os, Platform, effective_rp_id, passkey_option_visible, prf_capability};
 use crate::signers::{
@@ -188,32 +189,27 @@ fn to_method_list(
     set_error.set(None);
 }
 
-/// A text field's signal whose buffer is wiped when its owner is cleaned up. Handlers must not read
-/// it with `.get()`, whose clone is freed unwiped. `prop:value` does, which is a documented limit.
-fn secret_signal() -> (ReadSignal<String>, WriteSignal<String>) {
-    let (read, write) = signal(String::new());
-    on_cleanup(move || {
-        let _ = write.try_update_untracked(Zeroize::zeroize);
-    });
-    (read, write)
+/// A secret field is read only on submit, so wasm memory never holds it while it is typed.
+fn typed(input: NodeRef<Input>) -> Zeroizing<String> {
+    let input = input.try_get_untracked().flatten();
+    Zeroizing::new(input.map(|input| input.value()).unwrap_or_default())
 }
 
-/// `set` would free the previous buffer unwiped.
-fn replace_secret(set: WriteSignal<String>, value: String) {
-    set.update(|s| {
-        s.zeroize();
-        *s = value;
-    });
+fn empty(input: NodeRef<Input>) {
+    if let Some(input) = input.try_get_untracked().flatten() {
+        input.set_value("");
+    }
 }
 
-/// Move the buffer out of a secret signal, with no copy, emptying the field. It is wiped on drop,
-/// including when an aborted attempt drops its future.
-fn take_secret(set: WriteSignal<String>) -> Zeroizing<String> {
-    Zeroizing::new(set.try_update(core::mem::take).unwrap_or_default())
+fn take_value(field: &web_sys::HtmlInputElement) -> Zeroizing<String> {
+    let value = Zeroizing::new(field.value());
+    field.set_value("");
+    value
 }
 
-fn clear_secret(set: WriteSignal<String>) {
-    drop(take_secret(set));
+fn take_typed(input: NodeRef<Input>) -> Zeroizing<String> {
+    let field = input.try_get_untracked().flatten();
+    field.map(|field| take_value(&field)).unwrap_or_default()
 }
 
 fn deliver(
@@ -257,10 +253,9 @@ fn deliver(
 ///
 /// # Typed secrets
 ///
-/// The buffer of each input's signal is wiped with `zeroize` when a submit takes it, when a rejected
-/// value is cleared and when the step is left. That is the signal's buffer and nothing else. The DOM
-/// value, `event.target.value` and `prop:value` clones stay until the JS collector or the allocator
-/// reuses them, and nothing here can reach copies inside `nostr`. Emptying a field does not undo
+/// A secret field is read only on submit, into a buffer that is wiped with `zeroize` when the login
+/// attempt ends. That is the submitted copy and nothing else. The DOM value stays until the JS
+/// collector reuses it, and nothing here can reach copies inside `nostr`. Emptying a field does not undo
 /// a paste, so a secret pasted in the wrong field should be treated as exposed.
 ///
 /// The secret key and read-only inputs empty on every submit. The password inputs do too, except
@@ -268,8 +263,8 @@ fn deliver(
 /// saved ncryptsec in a field. A bunker URI stays after a
 /// failed login, in clear text with any secret, until the user leaves the step, unless it is
 /// [`NostrAuthError::InvalidBunkerUri`], which empties it. An ncryptsec string stays after
-/// [`NostrAuthError::WrongPassword`] and [`NostrAuthError::NcryptsecDecryptAborted`], and empties on
-/// [`NostrAuthError::InvalidNcryptsec`].
+/// [`NostrAuthError::WrongPassword`], [`NostrAuthError::NcryptsecWorkerFailed`] and
+/// [`NostrAuthError::NcryptsecDecryptAborted`], and empties on [`NostrAuthError::InvalidNcryptsec`].
 #[expect(
     clippy::too_many_lines,
     reason = "one component body wires every login step"
@@ -894,7 +889,7 @@ fn StepBunker(
     platform: ReadSignal<Platform>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
-    let (uri, set_uri) = secret_signal();
+    let uri = NodeRef::<Input>::new();
     let (loading, set_loading) = signal(false);
     let timeout = config.bunker_timeout_secs;
     let perms = StoredValue::new(config.bunker_perms);
@@ -903,7 +898,7 @@ fn StepBunker(
         if loading.get_untracked() {
             return;
         }
-        let uri_val = uri.with_untracked(|u| Zeroizing::new(u.trim().to_owned()));
+        let uri_val = Zeroizing::new(typed(uri).trim().to_owned());
         if uri_val.is_empty() {
             set_error.set(Some("Please paste a bunker:// URI.".into()));
             return;
@@ -920,7 +915,7 @@ fn StepBunker(
                 Err(e) => {
                     // Nothing was sent and a retry cannot succeed, and this may be a pasted nsec.
                     if matches!(e, NostrAuthError::InvalidBunkerUri(_)) {
-                        clear_secret(set_uri);
+                        empty(uri);
                     }
                     set_error.set(Some(e.to_string()));
                     set_loading.set(false);
@@ -960,8 +955,7 @@ fn StepBunker(
                 spellcheck="false"
                 data-nostr-input="bunker-uri"
                 aria-label="Bunker URI"
-                on:input=move |e| replace_secret(set_uri, event_target_value(&e))
-                prop:value=move || uri.get()
+                node_ref=uri
                 on:keydown={
                     move |e: web_sys::KeyboardEvent| {
                         if enter_submits(&e.key(), e.is_composing(), e.key_code()) { connect(); }
@@ -1072,10 +1066,10 @@ fn StepReadOnly(
     on_auth: Callback<AuthResult>,
     set_error: WriteSignal<Option<String>>,
 ) -> impl IntoView {
-    let (input, set_input) = secret_signal();
+    let input = NodeRef::<Input>::new();
 
     let submit = move || {
-        let val = take_secret(set_input);
+        let val = take_typed(input);
         match val.parse::<ReadOnlyHandle>() {
             Ok(handle) => on_auth.run(AuthResult::ReadOnly(handle)),
             Err(e) => set_error.set(Some(e.to_string())),
@@ -1103,8 +1097,7 @@ fn StepReadOnly(
                 spellcheck="false"
                 data-nostr-input="pubkey"
                 aria-label="Public key (npub or nprofile)"
-                on:input=move |e| replace_secret(set_input, event_target_value(&e))
-                prop:value=move || input.get()
+                node_ref=input
                 on:keydown=move |e: web_sys::KeyboardEvent| {
                     if enter_submits(&e.key(), e.is_composing(), e.key_code()) { submit(); }
                 }
@@ -1124,7 +1117,7 @@ const fn clears_ncryptsec(e: &NostrAuthError) -> bool {
     matches!(e, NostrAuthError::InvalidNcryptsec(_))
 }
 
-const BUSY_COPY: &str = "Unlocking your key, this takes a few seconds";
+const BUSY_COPY: &str = "Unlocking your key, this can take up to a minute";
 
 #[component]
 fn SubmitButton(
@@ -1146,11 +1139,7 @@ fn SubmitButton(
 }
 
 #[component]
-fn PasswordInput(
-    password: ReadSignal<String>,
-    set_password: WriteSignal<String>,
-    on_submit: impl Fn() + 'static,
-) -> impl IntoView {
+fn PasswordInput(password: NodeRef<Input>, on_submit: impl Fn() + 'static) -> impl IntoView {
     view! {
         <input
             type="password"
@@ -1159,8 +1148,7 @@ fn PasswordInput(
             spellcheck="false"
             data-nostr-input="ncryptsec-password"
             aria-label="ncryptsec decryption password"
-            on:input=move |e| replace_secret(set_password, event_target_value(&e))
-            prop:value=move || password.get()
+            node_ref=password
             on:keydown=move |e: web_sys::KeyboardEvent| {
                 if enter_submits(&e.key(), e.is_composing(), e.key_code()) { on_submit(); }
             }
@@ -1168,15 +1156,14 @@ fn PasswordInput(
     }
 }
 
-/// What both ncryptsec steps share. It owns the password signal, so build it in the component body.
+/// What both ncryptsec steps share. It owns the loading signal, so build it in the component body.
 #[derive(Clone, Copy)]
 struct DecryptForm {
     attempt: Attempt,
     on_auth: Callback<AuthResult>,
     set_error: WriteSignal<Option<String>>,
     worker_url: StoredValue<Option<String>>,
-    password: ReadSignal<String>,
-    set_password: WriteSignal<String>,
+    password: NodeRef<Input>,
     loading: ReadSignal<bool>,
     set_loading: WriteSignal<bool>,
 }
@@ -1188,15 +1175,13 @@ impl DecryptForm {
         set_error: WriteSignal<Option<String>>,
         config: NostrAuthConfig,
     ) -> Self {
-        let (password, set_password) = secret_signal();
         let (loading, set_loading) = signal(false);
         Self {
             attempt,
             on_auth,
             set_error,
             worker_url: StoredValue::new(config.ncryptsec_worker_url),
-            password,
-            set_password,
+            password: NodeRef::new(),
             loading,
             set_loading,
         }
@@ -1216,15 +1201,14 @@ impl DecryptForm {
             set_error,
             worker_url,
             password,
-            set_password,
             set_loading,
             ..
         } = self;
-        if password.with_untracked(String::is_empty) {
+        let password = take_typed(password);
+        if password.is_empty() {
             set_error.set(Some("Please enter your password.".into()));
             return;
         }
-        let password = take_secret(set_password);
         set_error.set(None);
         set_loading.set(true);
         let url = worker_url.get_value();
@@ -1261,21 +1245,21 @@ fn StepNcryptsec(
     set_error: WriteSignal<Option<String>>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
-    let (ncryptsec, set_ncryptsec) = secret_signal();
+    let ncryptsec = NodeRef::<Input>::new();
     let form = DecryptForm::new(attempt, on_auth, set_error, config);
 
     let decrypt = move || {
         if form.loading.get_untracked() {
             return;
         }
-        let nc = ncryptsec.with_untracked(|v| Zeroizing::new(v.trim().to_owned()));
+        let nc = Zeroizing::new(typed(ncryptsec).trim().to_owned());
         if nc.is_empty() {
             set_error.set(Some("Please paste your ncryptsec1... key.".into()));
             return;
         }
         form.submit(nc, None, move |e| {
             if clears_ncryptsec(e) {
-                clear_secret(set_ncryptsec);
+                empty(ncryptsec);
             }
         });
     };
@@ -1297,13 +1281,11 @@ fn StepNcryptsec(
                 spellcheck="false"
                 data-nostr-input="ncryptsec"
                 aria-label="ncryptsec encrypted key"
-                on:input=move |e| replace_secret(set_ncryptsec, event_target_value(&e))
-                prop:value=move || ncryptsec.get()
+                node_ref=ncryptsec
             />
 
             <PasswordInput
                 password=form.password
-                set_password=form.set_password
                 on_submit=decrypt
             />
 
@@ -1332,7 +1314,7 @@ fn StepNcryptsecUnlock(
 
     let to_full_step = move |message: Option<&str>| {
         attempt.cancel();
-        clear_secret(form.set_password);
+        empty(form.password);
         set_step.set(ModalStep::Ncryptsec);
         set_error.set(message.map(str::to_owned));
     };
@@ -1375,7 +1357,6 @@ fn StepNcryptsecUnlock(
 
             <PasswordInput
                 password=form.password
-                set_password=form.set_password
                 on_submit=unlock
             />
 
@@ -1431,10 +1412,10 @@ fn StepRawNsec(
     on_auth: Callback<AuthResult>,
     set_error: WriteSignal<Option<String>>,
 ) -> impl IntoView {
-    let (nsec, set_nsec) = secret_signal();
+    let nsec = NodeRef::<Input>::new();
 
     let import = move || {
-        let val = take_secret(set_nsec);
+        let val = take_typed(nsec);
         match RawKeySession::from_nsec_or_hex(&val) {
             Ok(session) => on_auth.run(AuthResult::RawNsec(session)),
             Err(e) => set_error.set(Some(e.to_string())),
@@ -1450,8 +1431,7 @@ fn StepRawNsec(
                 placeholder="nsec1... or 64-char hex"
                 data-nostr-input="nsec"
                 aria-label="Secret key (nsec or hex)"
-                on:input=move |e| replace_secret(set_nsec, event_target_value(&e))
-                prop:value=move || nsec.get()
+                node_ref=nsec
                 on:keydown=move |e: web_sys::KeyboardEvent| {
                     if enter_submits(&e.key(), e.is_composing(), e.key_code()) { import(); }
                 }
@@ -2026,33 +2006,21 @@ mod wasm_tests {
         assert_eq!(second.as_deref(), Some("b"));
     }
 
+    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
     #[wasm_bindgen_test]
-    fn take_secret_wipes_buffer_on_drop() {
-        let (read, set) = signal(String::new());
-        let value = sentinel();
-        let expected = value.clone().into_bytes();
-        let addr = value.as_ptr().addr();
-        set.set(value);
-        assert_eq!(read.with_untracked(|s| s.as_ptr().addr()), addr);
-        let taken = take_secret(set);
-        assert_eq!(taken.as_ptr().addr(), addr);
+    fn take_value_empties_the_field_and_wipes_on_drop() {
+        use wasm_bindgen::JsCast as _;
+        let secret = sentinel();
+        let field: web_sys::HtmlInputElement =
+            js_sys::eval("({ value: '' })").unwrap().unchecked_into();
+        field.set_value(&secret);
+        let expected = secret.into_bytes();
+        let taken = take_value(&field);
+        let addr = taken.as_ptr().addr();
         assert_eq!(matches(addr, &expected), expected.len());
+        assert_eq!(field.value(), "");
         drop(taken);
         assert!(matches(addr, &expected) <= 4);
-        assert!(read.with_untracked(String::is_empty));
-    }
-
-    #[wasm_bindgen_test]
-    fn clear_secret_wipes_buffer() {
-        let (read, set) = signal(String::new());
-        let value = sentinel();
-        let expected = value.clone().into_bytes();
-        let addr = value.as_ptr().addr();
-        set.set(value);
-        assert_eq!(matches(addr, &expected), expected.len());
-        clear_secret(set);
-        assert!(matches(addr, &expected) <= 4);
-        assert!(read.with_untracked(String::is_empty));
     }
 
     #[wasm_bindgen_test]
@@ -2063,39 +2031,5 @@ mod wasm_tests {
         assert_eq!(matches(addr, &expected), expected.len());
         drop(core::hint::black_box(value));
         assert!(matches(addr, &expected) >= 48);
-    }
-
-    // Fails if reactive_graph disposes nodes before it runs cleanups.
-    #[wasm_bindgen_test]
-    fn secret_signal_wipes_on_cleanup() {
-        let owner = Owner::new();
-        let (addr, expected) = owner.with(|| {
-            let (read, set) = secret_signal();
-            let value = sentinel();
-            let expected = value.clone().into_bytes();
-            let addr = value.as_ptr().addr();
-            set.set(value);
-            assert_eq!(read.with_untracked(|s| s.as_ptr().addr()), addr);
-            (addr, expected)
-        });
-        assert_eq!(matches(addr, &expected), expected.len());
-        owner.cleanup();
-        assert!(matches(addr, &expected) <= 4);
-    }
-
-    #[wasm_bindgen_test]
-    fn replace_secret_wipes_previous_value() {
-        Owner::new().with(|| {
-            let (_read, set) = secret_signal();
-            let value = sentinel();
-            let expected = value.clone().into_bytes();
-            let addr = value.as_ptr().addr();
-            set.set(value);
-            replace_secret(set, String::from("next keystroke"));
-            assert!(
-                matches(addr, &expected) <= 4,
-                "previous field value survives unwiped"
-            );
-        });
     }
 }

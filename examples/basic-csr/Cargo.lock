@@ -1206,19 +1206,18 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bitcoin_hashes 1.2.0",
- "codee",
  "futures",
  "getrandom 0.4.4",
  "js-sys",
  "leptos",
  "leptos-use-event-listener",
- "leptos-use-storage",
  "leptos-use-window",
  "nostr",
  "send_wrapper",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1289,15 +1288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leptos-use-maybe-rw-signal"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff6f223108aa2e3339ecd3359c5375673eac3afde508739e163e79fb9e267499"
-dependencies = [
- "leptos",
-]
-
-[[package]]
 name = "leptos-use-now"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1306,26 +1296,6 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "leptos",
-]
-
-[[package]]
-name = "leptos-use-storage"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8445ee1e70ac5f4fbf60c8a4ca166170d213dc9bc1c159d40103e99542b4c70"
-dependencies = [
- "codee",
- "leptos",
- "leptos-use-event-listener",
- "leptos-use-filters",
- "leptos-use-maybe-rw-signal",
- "leptos-use-watch-with-options",
- "leptos-use-window",
- "send_wrapper",
- "sendwrap-fn",
- "thiserror 2.0.21",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -2365,6 +2335,22 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "typed-builder"

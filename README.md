@@ -281,10 +281,11 @@ let config = NostrAuthConfig {
 ```
 
 `ncryptsec_worker_url` defaults to `None`: the app then decrypts on the main thread exactly as
-before, silently. Nothing is tried by default. The URL needs:
+before. Nothing is tried by default. The URL needs:
 
 - An absolute same-origin path, including any public URL prefix.
-- Module workers: Chrome 80, Safari 15, Firefox 114 or later. Older browsers fall back.
+- Module workers: Chrome 80, Safari 15, Firefox 114 or later. In older browsers `ncryptsec` cannot
+  be decrypted once the URL is set.
 - CSP: `script-src 'self'` covers a same-origin worker. A page CSP that sets `worker-src` or
   `child-src` explicitly must include `'self'` there. A CSP sent on the worker script's own
   response must allow what the page needs to load its wasm: `'wasm-unsafe-eval'`, plus
@@ -316,8 +317,8 @@ Trunk emits three files: `nostr-auth-worker_loader.js` (about 55 bytes), `nostr-
 
 **Serve the three `nostr-auth-worker*` files with `Cache-Control: no-cache`.** Trunk does not
 content-hash worker files, so their names stay the same across deploys and a browser could keep
-stale copies. Glue and wasm from different builds fail to load: the user waits out the 10 s
-timeout, then falls back. An old protocol falls back on the version check. `no-cache` makes the
+stale copies. Glue and wasm from different builds fail to load: the user waits out the 60 s
+timeout, then gets an error. An old protocol fails the version check. `no-cache` makes the
 browser revalidate on each load, a cheap 304 when nothing changed.
 
 ### cargo-leptos
@@ -332,8 +333,8 @@ leptosNostrAuthNcryptsecWorker();
 ```
 
 cargo-leptos names the wasm `<output-name>.wasm`, not wasm-bindgen's default `<name>_bg.wasm`. A
-bare `init()` 404s, fires no worker event, and every decrypt waits out the 10 s timeout before
-falling back. The paths sit under `site-pkg-dir` (default `pkg`), and `my-app` is the cargo-leptos
+bare `init()` 404s, fires no worker event, and every decrypt waits out the 60 s timeout and
+then fails. The paths sit under `site-pkg-dir` (default `pkg`), and `my-app` is the cargo-leptos
 output name (default: the project `name`).
 
 It needs these in `Cargo.toml` (or `[[workspace.metadata.leptos]]`). Leave `LEPTOS_HASH_FILES`
@@ -353,22 +354,17 @@ page's inline script.
 Unhashed `/pkg` files need the same `Cache-Control: no-cache` treatment: `/pkg/*` and
 `/nostr-auth-worker.js`.
 
-### When it falls back to the main thread
+### `NcryptsecWorkerFailed`
 
-The decision is made before the password is sent, and the fallback decrypts exactly as without a
-worker.
+With a URL configured, `ncryptsec` is never decrypted on the main thread. A worker that does not
+start ends the attempt before the password is sent, and the modal shows "Couldn't start the decrypt
+worker. Retry" and keeps the `ncryptsec` field. The causes:
 
-- No URL configured: the main-thread path, silently.
-- With a URL configured, these cases fall back:
-  - the `Worker` constructor throws (an unsupported browser, or a bad or cross-origin URL);
-  - an `error` event before the worker is ready (a 404, or a syntax error);
-  - no ready message within 10 s. A wasm load failure inside a worker fires no event, so this case
-    costs the user 10 s;
-  - a protocol version mismatch (a stale cached worker; see `Cache-Control` above).
-
-When a configured worker fails, the first such fallback on a page logs one `console.warn` naming
-the cause, and later ones are silent. If you see it, you are on the slow path. With no URL
-configured nothing is logged.
+- the `Worker` constructor throws (an unsupported browser, or a bad or cross-origin URL);
+- an `error` event before the worker is ready (a 404, or a syntax error);
+- no ready message within 60 s. A wasm load failure inside a worker fires no event, so this case
+  costs the user 60 s;
+- a protocol version mismatch (a stale cached worker; see `Cache-Control` above).
 
 ### `NcryptsecDecryptAborted`
 
@@ -494,16 +490,15 @@ pasted key. Prefer an extension or a bunker, which keep the key out of the page.
 
 ### What is wiped, and what is not
 
-Wiped: the login fields' Rust buffers (on submit, on rejection and on leaving the step), the
-submitted bunker URI and `ncryptsec` copies, the `ncryptsec` copy an encrypted-key session keeps for
+Wiped: the copies the modal reads from its secret fields on submit (nothing is read while typing), the `ncryptsec` copy an encrypted-key session keeps for
 saving, the passkey PRF bytes, and the key inside `Keys` on
 drop (`nostr`'s best-effort `non_secure_erase`). With the `ncryptsec` worker, the password, the
 encrypted payload and the decrypted key cross to and from the worker only as transferred byte
 buffers. The worker zero-fills the inputs it receives, the main thread zero-fills the returned
 key, and the outgoing buffers are detached by the transfer (zero-filled only if posting fails).
 
-Not wiped: browser strings (the input's DOM value, `event.target.value`, the credential's
-`ArrayBuffer`), `prop:value` clones, the passkey hash state, scrypt's buffers (one allows cheap
+Not wiped: browser strings (the input's DOM value, the credential's
+`ArrayBuffer`), the passkey hash state, scrypt's buffers (one allows cheap
 password guessing from a memory read), the worker's memory (scrypt's buffers and its key copies:
 released when the worker is terminated, not wiped), copies the compiler made, the bunker one-time
 secret inside `nostr`'s parser, the bunker pairing key's hex strings and localStorage copy, NIP-44
@@ -535,7 +530,7 @@ bulk-memory instructions.
   by 64 MiB at `log_n = 16` and 256 MiB at 18. On a low-memory phone that can abort the app.
 - With `ncryptsec_worker_url` set (see
   [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread)), neither
-  happens. Only the fallback path behaves as before.
+  happens.
 
 ## Examples
 
@@ -545,6 +540,17 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 |---|---|---|
 | [`basic-csr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/basic-csr) | CSR with Trunk, signing | `cd examples/basic-csr && trunk serve` |
 | [`with-axum-ssr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/with-axum-ssr) | SSR and hydration with cargo-leptos and Axum, a strict CSP | `cd examples/with-axum-ssr && cargo leptos serve` |
+
+## Upgrading from 0.4
+
+- With `ncryptsec_worker_url` set, a worker that does not start is now
+  `NostrAuthError::NcryptsecWorkerFailed` instead of a decrypt on the main thread. Check that the
+  URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
+- The crate no longer writes to the console. A passkey ceremony's error goes to `tracing`, and a
+  failed restore is in `restore_error` as before.
+- A saved session is read from storage when a login or a restore lands, not from a copy made at
+  mount, so two providers sharing a storage key no longer act on a stale value. The stored record
+  is no longer rewritten on load.
 
 ## Upgrading from 0.3
 

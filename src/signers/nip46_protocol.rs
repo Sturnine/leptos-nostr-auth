@@ -1,5 +1,4 @@
 use core::cell::RefCell;
-use core::fmt;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -342,6 +341,7 @@ pub(super) fn parse_auth_url(raw: &str) -> Option<HttpsUrl> {
     (parsed.len() <= MAX_AUTH_URL_BYTES).then_some(HttpsUrl(parsed))
 }
 
+#[derive(Debug)]
 pub(super) enum RpcFailure {
     Timeout {
         /// A verified signer had already answered this request.
@@ -375,44 +375,6 @@ pub(super) enum RpcFailure {
     /// The request is over NIP-44's plaintext limit, so no signer could read it. Nothing was sent.
     TooLarge,
     SessionClosed,
-}
-
-impl fmt::Debug for RpcFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timeout {
-                signer_answered,
-                relay_asked_auth,
-            } => f
-                .debug_struct("Timeout")
-                .field("signer_answered", signer_answered)
-                .field("relay_asked_auth", relay_asked_auth)
-                .finish(),
-            Self::AuthRequired => f.write_str("AuthRequired"),
-            Self::Socket(e) => f.debug_tuple("Socket").field(e).finish(),
-            Self::SocketLost {
-                signer_answered,
-                replaced,
-            } => f
-                .debug_struct("SocketLost")
-                .field("signer_answered", signer_answered)
-                .field("replaced", replaced)
-                .finish(),
-            Self::Relay {
-                reason,
-                signer_answered,
-            } => f
-                .debug_struct("Relay")
-                .field("reason", reason)
-                .field("signer_answered", signer_answered)
-                .finish(),
-            Self::Signer(text) => f.debug_tuple("Signer").field(text).finish(),
-            Self::Malformed(text) => f.debug_tuple("Malformed").field(text).finish(),
-            Self::Build => f.write_str("Build"),
-            Self::TooLarge => f.write_str("TooLarge"),
-            Self::SessionClosed => f.write_str("SessionClosed"),
-        }
-    }
 }
 
 impl RpcFailure {
@@ -1211,13 +1173,31 @@ mod tests {
     // Verification: each starts from a genuine frame and changes one thing.
 
     #[test]
-    fn rejects_valid_response_with_wrong_signature() {
-        assert_positive_control(NostrConnectMethod::Connect, |fx| fx.response("ack"));
-        let mut fx = Fx::new(NostrConnectMethod::Connect);
-        let other = fx.response("other");
-        let mut forged = serde_json::to_value(fx.response("ack")).unwrap();
-        set(&mut forged, "sig", serde_json::to_value(other.sig).unwrap());
-        assert_dropped(&mut fx, &value_frame(&forged));
+    fn rejects_a_wrong_signature_whatever_the_frame_says() {
+        type Make = fn(&Fx) -> Event;
+        let ack: Make = |fx| fx.response("ack");
+        let key: Make = |fx| fx.response(&Keys::generate().public_key().to_hex());
+        let auth_url: Make = |fx| auth_url_event(fx, TOKEN_URL);
+        assert_positive_control(NostrConnectMethod::Connect, ack);
+        assert_positive_control(NostrConnectMethod::GetPublicKey, key);
+        assert!(matches!(
+            Fx::new(NostrConnectMethod::Connect)
+                .prompt_from_genuine_auth_url()
+                .as_slice(),
+            [Effect::Prompt { .. }]
+        ));
+        for (method, make) in [
+            (NostrConnectMethod::Connect, ack),
+            (NostrConnectMethod::GetPublicKey, key),
+            (NostrConnectMethod::Connect, auth_url),
+        ] {
+            let mut fx = Fx::new(method);
+            let other = fx.response("other");
+            let mut forged = serde_json::to_value(make(&fx)).unwrap();
+            set(&mut forged, "sig", serde_json::to_value(other.sig).unwrap());
+            assert_dropped(&mut fx, &value_frame(&forged));
+            assert!(!fx.auth_seen());
+        }
     }
 
     #[test]
@@ -1242,19 +1222,6 @@ mod tests {
         let sig = attacker.sign_schnorr(EventId::from_hex(&id).unwrap().as_bytes());
         set(&mut forged, "id", id.into());
         set(&mut forged, "sig", serde_json::to_value(sig).unwrap());
-        assert_dropped(&mut fx, &value_frame(&forged));
-    }
-
-    #[test]
-    fn rejects_wrong_signature_on_get_public_key() {
-        let different = Keys::generate().public_key().to_hex();
-        assert_positive_control(NostrConnectMethod::GetPublicKey, |fx| {
-            fx.response(&different)
-        });
-        let mut fx = Fx::new(NostrConnectMethod::GetPublicKey);
-        let other = fx.response("other");
-        let mut forged = serde_json::to_value(fx.response(&different)).unwrap();
-        set(&mut forged, "sig", serde_json::to_value(other.sig).unwrap());
         assert_dropped(&mut fx, &value_frame(&forged));
     }
 
@@ -1660,13 +1627,20 @@ mod tests {
                 "{text} accepted as ack"
             );
         }
-        assert!(connect_result(echo("s3"), Some("s3")).is_ok());
-        assert!(connect_result(echo("s3"), None).is_err());
-        assert!(connect_result(ResponseResult::Ack, None).is_ok());
-        assert!(
-            connect_result(ResponseResult::ConnectSecret(String::new()), Some("")).is_err(),
-            "empty reply accepted as paired"
-        );
+        let secret = |t: &str| ResponseResult::ConnectSecret(t.to_owned());
+        for (reply, sent, accepted) in [
+            (ResponseResult::Ack, None, true),
+            (secret("s3"), Some("s3"), true),
+            (secret("s3"), None, false),
+            (secret(""), None, false),
+            (secret(""), Some(""), false),
+        ] {
+            assert_eq!(
+                connect_result(reply.clone(), sent).is_ok(),
+                accepted,
+                "{reply:?} for {sent:?}"
+            );
+        }
         for reply in ["bad secret s3", "bad s\u{200B}3"] {
             let refused = connect_result(echo(reply), Some("s3")).unwrap_err();
             assert!(
@@ -1681,12 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_result_allow_list() {
-        assert!(connect_result(ResponseResult::Ack, None).is_ok());
-        assert!(connect_result(ResponseResult::ConnectSecret("s".into()), Some("s")).is_ok());
-        assert!(connect_result(ResponseResult::ConnectSecret("s".into()), None).is_err());
-        assert!(connect_result(ResponseResult::ConnectSecret(String::new()), None).is_err());
-        assert!(connect_result(ResponseResult::ConnectSecret(String::new()), Some("")).is_err());
+    fn connect_refuses_the_reserved_literals() {
         for (literal, expect) in [("auth_url", "AuthUrl"), ("error", "Error")] {
             let mut fx = Fx::new(NostrConnectMethod::Connect);
             let event = fx.signed(&format!(
@@ -1918,22 +1887,6 @@ mod tests {
         let challenge = auth_url_event(&fx, "HTTPS://Signer.Example/a b");
         let (_, url) = only_prompt(fx.feed(&frame(&challenge)));
         assert_eq!(url.as_str(), "https://signer.example/a%20b");
-    }
-
-    #[test]
-    fn rejects_wrong_signature_on_auth_url() {
-        assert!(matches!(
-            Fx::new(NostrConnectMethod::Connect)
-                .prompt_from_genuine_auth_url()
-                .as_slice(),
-            [Effect::Prompt { .. }]
-        ));
-        let mut fx = Fx::new(NostrConnectMethod::Connect);
-        let other = fx.response("other");
-        let mut forged = serde_json::to_value(auth_url_event(&fx, TOKEN_URL)).unwrap();
-        set(&mut forged, "sig", serde_json::to_value(other.sig).unwrap());
-        assert_dropped(&mut fx, &value_frame(&forged));
-        assert!(!fx.auth_seen());
     }
 
     #[test]
@@ -2176,14 +2129,6 @@ mod tests {
         ] {
             assert!(!text.contains("SECRETTOKEN") && !text.contains("signer.example"));
         }
-    }
-
-    #[test]
-    fn late_response_settles_ok_without_presenter() {
-        let mut fx = Fx::new(NostrConnectMethod::Connect);
-        seen(&mut fx);
-        let event = fx.response("ack");
-        assert!(only_outcome(fx.feed(&frame(&event))).is_ok());
     }
 
     #[test]

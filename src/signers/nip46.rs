@@ -1089,6 +1089,7 @@ mod imp {
                 Keys::generate().public_key().to_hex()
             );
             let err = BunkerSession::connect(&uri, 1).await.err().unwrap();
+            test_ws::install();
             assert!(!format!("{err:?}").contains("tok"), "{err:?}");
         }
 
