@@ -26,10 +26,15 @@ commit_preprocessors = [
   { pattern = '^Revert "Merge pull request (#\d+) from [^/]+/([^"]+)"', replace = 'Revert $1 ($2)' },
   # The template prints only a conventional commit's description.
   { pattern = '(?i)^revert: ', replace = 'Revert ' },
+  # One-off for 0.5.0; remove once v0.5.0 is tagged.
+  { pattern = "^fix\\(ncryptsec\\)!: return an error when the configured worker won't start$", replace = "fix(ncryptsec)!: return an error when the configured ncryptsec worker won't start" },
 ]
 
 # HTML comments order the groups; striptags removes them from the output.
 commit_parsers = [
+  # One-off for 0.5.0; remove once v0.5.0 is tagged.
+  { sha = "1ee02e670b903eedb1603a9aebbac5d9d6efcd5c", skip = true },
+  { sha = "0ef31b35ac7bda23f0957f72aace8947cf906c6b", skip = true },
   { field = "scope", pattern = '(?i)^(test|ci|chore|style|build)$', skip = true },
   { message = '(?i)^feat\b', group = "<!-- 0 -->Added" },
   { message = '(?i)^(perf|refactor|revert|reapply)\b', group = "<!-- 1 -->Changed" },
