@@ -93,24 +93,30 @@ pub(crate) fn sanitize_remote_text(text: &str) -> String {
 }
 
 fn sign_with_keys(keys: &Keys, event_json: &str) -> Result<String, NostrAuthError> {
-    let signed = event_contract::prepare(event_json, keys.public_key())?
-        .finalize(keys)
-        .map_err(|e| NostrAuthError::SigningFailed(e.to_string()))?;
+    let unsigned = event_contract::prepare(event_json, keys.public_key())?;
+    debug!(kind = unsigned.kind.as_u16(), "local key: signing an event");
+    let signed = unsigned.finalize(keys).map_err(|e| {
+        debug!("local key: signing failed");
+        NostrAuthError::SigningFailed(e.to_string())
+    })?;
     serde_json::to_string(&signed).map_err(|e| NostrAuthError::Serialization(e.to_string()))
 }
 
 /// Refuse a key that is not on the curve. `PublicKey`'s `from_hex`, `from_slice` and `from_bech32`
 /// do not check, so a typed key can still be off it.
 pub(crate) fn check_on_curve(key: &PublicKey) -> Result<(), NostrAuthError> {
-    key.xonly()
-        .map(|_| ())
-        .map_err(|e| NostrAuthError::InvalidPublicKey(e.to_string()))
+    key.xonly().map(|_| ()).map_err(|e| {
+        debug!("a public key is off the curve");
+        NostrAuthError::InvalidPublicKey(e.to_string())
+    })
 }
 
 /// The error quotes no input.
 pub(crate) fn public_key_from_hex(hex: &str) -> Result<PublicKey, NostrAuthError> {
-    let key =
-        PublicKey::from_hex(hex).map_err(|e| NostrAuthError::InvalidPublicKey(e.to_string()))?;
+    let key = PublicKey::from_hex(hex).map_err(|e| {
+        debug!("a hex public key does not parse");
+        NostrAuthError::InvalidPublicKey(e.to_string())
+    })?;
     check_on_curve(&key)?;
     Ok(key)
 }
@@ -121,8 +127,11 @@ fn encrypt_with_keys(
     plaintext: &str,
 ) -> Result<String, NostrAuthError> {
     check_on_curve(peer)?;
-    nip44::encrypt(keys.secret_key(), peer, plaintext, nip44::Version::V2)
-        .map_err(|e| NostrAuthError::EncryptionFailed(e.to_string()))
+    trace!("local key: nip44 encrypt");
+    nip44::encrypt(keys.secret_key(), peer, plaintext, nip44::Version::V2).map_err(|e| {
+        debug!("local key: nip44 encrypt failed");
+        NostrAuthError::EncryptionFailed(e.to_string())
+    })
 }
 
 fn decrypt_with_keys(
@@ -132,8 +141,11 @@ fn decrypt_with_keys(
 ) -> Result<String, NostrAuthError> {
     check_on_curve(peer)?;
     // Display only: `Debug` of this error prints a source that can hold the decrypted bytes.
-    nip44::decrypt(keys.secret_key(), peer, ciphertext)
-        .map_err(|e| NostrAuthError::EncryptionFailed(e.to_string()))
+    trace!("local key: nip44 decrypt");
+    nip44::decrypt(keys.secret_key(), peer, ciphertext).map_err(|e| {
+        debug!("local key: nip44 decrypt failed");
+        NostrAuthError::EncryptionFailed(e.to_string())
+    })
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

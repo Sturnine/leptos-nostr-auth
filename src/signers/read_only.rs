@@ -22,18 +22,22 @@ impl core::str::FromStr for ReadOnlyHandle {
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let input = input.trim();
         if input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()) {
+            debug!("read-only: a hex key was refused");
             return Err(NostrAuthError::HexPublicKey);
         }
         let Ok(public_key) = PublicKey::from_bech32(input) else {
+            debug!("read-only: the value is not an npub or nprofile");
             return Err(NostrAuthError::InvalidPublicKey(
                 "Expected npub1... or nprofile1...".into(),
             ));
         };
         if super::check_on_curve(&public_key).is_err() {
+            debug!("read-only: the key is off the curve");
             return Err(NostrAuthError::InvalidPublicKey(
                 "Not a valid public key. If this is a secret key, do not paste it here.".into(),
             ));
         }
+        debug!(pubkey = %public_key, "read-only: session created");
         Ok(Self { public_key })
     }
 }

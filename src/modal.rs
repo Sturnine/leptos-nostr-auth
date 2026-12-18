@@ -29,7 +29,7 @@ use crate::types::{
     AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, PersistedSession,
 };
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum ModalStep {
     MethodSelect,
     Extension,
@@ -79,7 +79,11 @@ impl Attempt {
     /// Reports whether a login was running. A failed login counts as ended.
     pub(crate) fn cancel(self) -> bool {
         let handle = self.0.try_update_value(Option::take).flatten();
-        handle.map(|handle| handle.abort()).is_some()
+        let running = handle.map(|handle| handle.abort()).is_some();
+        if running {
+            debug!("running login cancelled");
+        }
+        running
     }
 
     fn wrap(self, body: impl Future<Output = ()>) -> impl Future<Output = ()> {
@@ -357,6 +361,15 @@ pub fn NostrAuthModal(
                     close();
                 }
             },
+            false,
+        );
+    }
+
+    #[cfg(feature = "tracing")]
+    {
+        Effect::watch(
+            move || step.get(),
+            |step, _, _| debug!(step = ?step, "modal step changed"),
             false,
         );
     }
@@ -837,6 +850,7 @@ fn StepExtension(
     let login = move || {
         set_error.set(None);
         set_loading.set(true);
+        debug!("extension login submitted");
         attempt.spawn(async move {
             match Nip07Handle::get_public_key().await {
                 Ok(handle) => {
@@ -844,6 +858,7 @@ fn StepExtension(
                     on_auth.run(AuthResult::Extension(handle));
                 }
                 Err(e) => {
+                    debug!(error = %e, "extension login failed");
                     set_error.set(Some(e.to_string()));
                     set_loading.set(false);
                 }
@@ -906,6 +921,7 @@ fn StepBunker(
         set_error.set(None);
         set_loading.set(true);
         let perms = perms.get_value();
+        debug!(timeout_secs = timeout, "bunker login submitted");
         attempt.spawn(async move {
             match BunkerSession::connect_with_perms(&uri_val, timeout, &perms).await {
                 Ok(session) => {
@@ -913,6 +929,7 @@ fn StepBunker(
                     on_auth.run(AuthResult::Bunker(Box::new(session)));
                 }
                 Err(e) => {
+                    debug!(error = %e, "bunker login failed");
                     // Nothing was sent and a retry cannot succeed, and this may be a pasted nsec.
                     if matches!(e, NostrAuthError::InvalidBunkerUri(_)) {
                         empty(uri);
@@ -992,6 +1009,7 @@ fn StepPasskey(
     let await_ceremony =
         move |begun: Result<PendingPasskey, NostrAuthError>, creating: bool| match begun {
             Ok(pending) => {
+                debug!(creating, "passkey ceremony submitted");
                 set_sub_step.set(PasskeySubStep::Loading);
                 set_error.set(None);
                 set_orphan.set(false);
@@ -999,6 +1017,7 @@ fn StepPasskey(
                     match pending.finish().await {
                         Ok(session) => on_auth.run(AuthResult::Passkey(session)),
                         Err(e) => {
+                            debug!(error = %e, creating, "passkey ceremony failed");
                             set_orphan
                                 .set(creating && matches!(e, NostrAuthError::PasskeyNotSupported));
                             set_error.set(Some(e.to_string()));
@@ -1007,7 +1026,10 @@ fn StepPasskey(
                     }
                 });
             }
-            Err(e) => set_error.set(Some(e.to_string())),
+            Err(e) => {
+                debug!(error = %e, creating, "passkey ceremony could not start");
+                set_error.set(Some(e.to_string()));
+            }
         };
 
     view! {
@@ -1072,7 +1094,10 @@ fn StepReadOnly(
         let val = take_typed(input);
         match val.parse::<ReadOnlyHandle>() {
             Ok(handle) => on_auth.run(AuthResult::ReadOnly(handle)),
-            Err(e) => set_error.set(Some(e.to_string())),
+            Err(e) => {
+                debug!(error = %e, "read-only login rejected");
+                set_error.set(Some(e.to_string()));
+            }
         }
     };
 
@@ -1212,6 +1237,11 @@ impl DecryptForm {
         set_error.set(None);
         set_loading.set(true);
         let url = worker_url.get_value();
+        debug!(
+            expected_key = expected.is_some(),
+            worker_url = url.is_some(),
+            "ncryptsec unlock submitted"
+        );
         attempt.spawn(async move {
             let opened = RawKeySession::from_ncryptsec_off_thread(
                 ncryptsec.as_ref(),
@@ -1229,6 +1259,7 @@ impl DecryptForm {
                     on_auth.run(AuthResult::Ncryptsec(session));
                 }
                 Err(e) => {
+                    debug!(error = %e, "ncryptsec unlock failed");
                     on_error(&e);
                     set_error.set(Some(e.to_string()));
                     set_loading.set(false);
@@ -1418,7 +1449,10 @@ fn StepRawNsec(
         let val = take_typed(nsec);
         match RawKeySession::from_nsec_or_hex(&val) {
             Ok(session) => on_auth.run(AuthResult::RawNsec(session)),
-            Err(e) => set_error.set(Some(e.to_string())),
+            Err(e) => {
+                debug!(error = %e, "secret key import rejected");
+                set_error.set(Some(e.to_string()));
+            }
         }
     };
 
@@ -1526,7 +1560,7 @@ mod tests {
             let attempt = Attempt::new();
             let running = attempt.wrap(core::future::ready(()));
             deliver(attempt, set_step, set_error, on_auth, read_only());
-            assert!(step.get_untracked() == ModalStep::MethodSelect);
+            assert_eq!(step.get_untracked(), ModalStep::MethodSelect);
             assert_eq!(error.get_untracked(), None);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(!attempt.cancel());
@@ -1543,8 +1577,9 @@ mod tests {
         };
         assert!(unlock_step(None).is_none());
         assert!(unlock_step(Some(&locked(LoginMethod::Passkey))).is_none());
-        assert!(
-            unlock_step(Some(&locked(LoginMethod::Ncryptsec))) == Some(ModalStep::NcryptsecUnlock)
+        assert_eq!(
+            unlock_step(Some(&locked(LoginMethod::Ncryptsec))),
+            Some(ModalStep::NcryptsecUnlock)
         );
     }
 

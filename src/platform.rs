@@ -77,6 +77,7 @@ impl Platform {
         #[cfg(not(feature = "ssr"))]
         {
             let Some(window) = web_sys::window() else {
+                debug!("platform: no window; using the server defaults");
                 return Self::server_default();
             };
 
@@ -96,6 +97,7 @@ impl Platform {
                         .hostname()
                         .is_ok_and(|host| is_ip_literal(&host));
 
+            debug!(os = ?os, has_nostr_extension, supports_webauthn, "platform: detected");
             Self {
                 os,
                 has_nostr_extension,
@@ -162,6 +164,7 @@ pub const fn page_has_been_active() -> Option<bool> {
 
 /// Unknown counts as inactive: every browser with WebAuthn PRF reports activation.
 pub fn prompt_allowed(been_active: Option<bool>) -> bool {
+    trace!(?been_active, "platform: user activation");
     been_active == Some(true)
 }
 

@@ -302,16 +302,39 @@ mod imp {
         worker_url: Option<&str>,
     ) -> Result<RawKeySession, NostrAuthError> {
         let encrypted = parse_ncryptsec(ncryptsec)?;
+        #[cfg(feature = "tracing")]
+        let started = js_sys::Date::now();
         let Some(url) = worker_url else {
+            debug!("ncryptsec: no worker configured; decrypting on the main thread");
             yield_for_paint().await;
-            return RawKeySession::decrypt_bare(ncryptsec, password);
+            let result = RawKeySession::decrypt_bare(ncryptsec, password);
+            debug!(
+                decrypted = result.is_ok(),
+                elapsed_ms = js_sys::Date::now() - started,
+                "ncryptsec: main-thread decrypt finished"
+            );
+            return result;
         };
-        let worker = spawn(url).ok_or(NostrAuthError::NcryptsecWorkerFailed)?;
+        let worker = spawn(url).ok_or_else(|| {
+            debug!("ncryptsec: the worker could not start");
+            NostrAuthError::NcryptsecWorkerFailed
+        })?;
+        debug!("ncryptsec: worker started");
         let guard = WorkerGuard::new(worker);
         match guard.next(READY_TIMEOUT_SECS).await {
-            Some(WorkerEvent::Message(data)) => read_ready(&data)?,
-            Some(WorkerEvent::Error) | None => return Err(NostrAuthError::NcryptsecWorkerFailed),
+            Some(WorkerEvent::Message(data)) => read_ready(&data).inspect_err(|_| {
+                debug!("ncryptsec: the worker's ready message was refused");
+            })?,
+            Some(WorkerEvent::Error) => {
+                debug!("ncryptsec: the worker errored before it was ready");
+                return Err(NostrAuthError::NcryptsecWorkerFailed);
+            }
+            None => {
+                debug!("ncryptsec: the worker was not ready in time");
+                return Err(NostrAuthError::NcryptsecWorkerFailed);
+            }
         }
+        trace!("ncryptsec: worker ready");
 
         let payload = Uint8Array::from(encrypted.as_vec().as_slice());
         let password_bytes = Uint8Array::from(password.as_bytes());
@@ -320,13 +343,19 @@ mod imp {
             &Array::of2(&payload.buffer(), &password_bytes.buffer()),
         );
         if posted.is_err() {
+            debug!("ncryptsec: posting to the worker failed");
             payload.fill(0, 0, payload.length());
             password_bytes.fill(0, 0, password_bytes.length());
             return Err(NostrAuthError::NcryptsecDecryptAborted);
         }
 
-        let secret_key = await_reply(&guard, reply_timeout_secs(encrypted.log_n())).await?;
-        Ok(RawKeySession::from_secret_key(secret_key))
+        let reply = await_reply(&guard, reply_timeout_secs(encrypted.log_n())).await;
+        debug!(
+            decrypted = reply.is_ok(),
+            elapsed_ms = js_sys::Date::now() - started,
+            "ncryptsec: worker decrypt finished"
+        );
+        Ok(RawKeySession::from_secret_key(reply?))
     }
 
     /// Scrypt on a slow device scales with `log_n`; this only has to end a worker that died without an `error` event.
@@ -338,10 +367,11 @@ mod imp {
         guard: &WorkerGuard,
         timeout_secs: u32,
     ) -> Result<SecretKey, NostrAuthError> {
-        match guard.next(timeout_secs).await {
-            Some(WorkerEvent::Message(data)) => read_reply(&data),
-            _ => Err(NostrAuthError::NcryptsecDecryptAborted),
+        if let Some(WorkerEvent::Message(data)) = guard.next(timeout_secs).await {
+            return read_reply(&data);
         }
+        debug!(timeout_secs, "ncryptsec: the worker gave no reply");
+        Err(NostrAuthError::NcryptsecDecryptAborted)
     }
 
     pub(super) fn run_worker() {

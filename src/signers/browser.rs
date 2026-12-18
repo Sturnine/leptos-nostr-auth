@@ -44,6 +44,7 @@ impl RpcTimer {
             .unchecked_into();
         let delay = i32::try_from(ms).unwrap_or(i32::MAX);
         let id = set_timeout.call2(&scope, &resolve, &delay.into()).unwrap();
+        trace!(ms, "timer: started");
         Self {
             scope,
             id,
@@ -59,6 +60,7 @@ impl RpcTimer {
 
 impl Drop for RpcTimer {
     fn drop(&mut self) {
+        trace!("timer: cleared");
         if let Ok(clear) = Reflect::get(&self.scope, &"clearTimeout".into())
             && let Some(clear) = clear.dyn_ref::<js_sys::Function>()
         {
@@ -106,6 +108,14 @@ pub(super) fn js_err_msg(e: &JsValue) -> String {
             || UNKNOWN_JS_ERROR.to_owned(),
             |text| sanitize_remote_text(&text),
         )
+}
+
+#[cfg(feature = "tracing")]
+pub(super) fn js_err_name(e: &JsValue) -> Option<String> {
+    Reflect::get(e, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|name| sanitize_remote_text(&name))
 }
 
 #[expect(
