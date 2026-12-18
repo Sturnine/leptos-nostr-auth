@@ -91,21 +91,43 @@ fn local_storage() -> Option<web_sys::Storage> {
 
 /// Undecodable JSON reads as nothing stored.
 pub fn read_session(key: &str) -> Option<PersistedSession> {
-    let json = Zeroizing::new(local_storage()?.get_item(key).ok()??);
-    serde_json::from_str(&json).ok()
+    let Some(storage) = local_storage() else {
+        trace!(storage_key = key, "read: localStorage unavailable");
+        return None;
+    };
+    let Some(json) = storage.get_item(key).ok().flatten().map(Zeroizing::new) else {
+        trace!(storage_key = key, "read: nothing stored");
+        return None;
+    };
+    let session = serde_json::from_str(&json).ok();
+    if session.is_some() {
+        trace!(storage_key = key, "read: stored session found");
+    } else {
+        warn!(storage_key = key, "read: stored value cannot be decoded");
+    }
+    session
 }
 
 /// Whether the write succeeded. A failed one leaves what was stored.
 pub fn write_session(key: &str, session: &PersistedSession) -> bool {
     let Ok(json) = serde_json::to_string(session).map(Zeroizing::new) else {
+        warn!(storage_key = key, "write: session cannot be encoded");
         return false;
     };
-    local_storage().is_some_and(|storage| storage.set_item(key, &json).is_ok())
+    let written = local_storage().is_some_and(|storage| storage.set_item(key, &json).is_ok());
+    debug!(storage_key = key, written, "write: stored session");
+    written
 }
 
 pub fn remove_session(key: &str) {
     if let Some(storage) = local_storage() {
-        let _ = storage.remove_item(key);
+        if storage.remove_item(key).is_err() {
+            warn!(storage_key = key, "remove: storage refused");
+        } else {
+            debug!(storage_key = key, "remove: stored session");
+        }
+    } else {
+        debug!(storage_key = key, "remove: localStorage unavailable");
     }
 }
 
@@ -127,16 +149,20 @@ pub fn passkey_restore_target(
     session: &PersistedSession,
 ) -> Result<(PublicKey, Vec<u8>), NostrAuthError> {
     let stored_pk = public_key_from_hex(&session.public_key_hex)?;
-    let cred_id_b64 = session
-        .passkey_credential_id
-        .as_deref()
-        .ok_or_else(|| NostrAuthError::PasskeyFailed("no credential ID stored".into()))?;
+    let cred_id_b64 = session.passkey_credential_id.as_deref().ok_or_else(|| {
+        debug!("restore: no passkey credential ID stored");
+        NostrAuthError::PasskeyFailed("no credential ID stored".into())
+    })?;
     let cred_id = base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         cred_id_b64,
     )
-    .map_err(|e| NostrAuthError::PasskeyFailed(e.to_string()))?;
+    .map_err(|e| {
+        debug!("restore: the stored passkey credential ID cannot be decoded");
+        NostrAuthError::PasskeyFailed(e.to_string())
+    })?;
     if cred_id.is_empty() {
+        debug!("restore: the stored passkey credential ID is empty");
         return Err(NostrAuthError::PasskeyFailed(
             "no credential ID stored".into(),
         ));
@@ -153,8 +179,12 @@ pub fn ncryptsec_restore_target(
         .ncryptsec
         .as_deref()
         .filter(|_| session.method == PersistedMethod::Ncryptsec)
-        .ok_or_else(|| NostrAuthError::InvalidNcryptsec("no ncryptsec stored".into()))?;
-    parse_ncryptsec(ncryptsec)?;
+        .ok_or_else(|| {
+            debug!("restore: no ncryptsec stored");
+            NostrAuthError::InvalidNcryptsec("no ncryptsec stored".into())
+        })?;
+    parse_ncryptsec(ncryptsec)
+        .inspect_err(|_| debug!("restore: the stored ncryptsec is invalid"))?;
     Ok((stored_pk, ncryptsec))
 }
 
@@ -167,6 +197,7 @@ pub fn check_unlocked(
     if session.public_key == *expected {
         Ok(session)
     } else {
+        debug!("unlock: the key opened differs from the stored one");
         Err(NostrAuthError::InvalidNcryptsec(
             "it opens a different key than the one saved with it".into(),
         ))
@@ -222,6 +253,7 @@ impl PendingRestore {
     pub async fn finish(self) -> Result<AuthResult, NostrAuthError> {
         let session = self.pending.finish().await?;
         if session.public_key != self.stored_pk {
+            debug!("restore: the passkey holds another key than the stored one");
             return Err(NostrAuthError::SignerKeyMismatch);
         }
         Ok(AuthResult::Passkey(session))
@@ -264,6 +296,7 @@ async fn restore_session_within(
         PersistedMethod::Extension => {
             let handle = Nip07Handle::get_public_key_within(extension_timeout_ms).await?;
             if handle.public_key != stored_pk {
+                debug!("restore: the extension holds another key than the stored one");
                 return Err(NostrAuthError::SignerKeyMismatch);
             }
             Ok(AuthResult::Extension(handle))
@@ -280,6 +313,7 @@ async fn restore_session_within(
             let session =
                 BunkerSession::reconnect(uri, bunker_timeout_secs, client_secret_hex).await?;
             if session.public_key != stored_pk {
+                debug!("restore: the bunker holds another key than the stored one");
                 return Err(NostrAuthError::SignerKeyMismatch);
             }
             Ok(AuthResult::Bunker(Box::new(session)))

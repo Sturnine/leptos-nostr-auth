@@ -144,6 +144,8 @@ mod imp {
     use zeroize::Zeroizing;
 
     use super::PasskeySession;
+    #[cfg(feature = "tracing")]
+    use crate::signers::browser::js_err_name;
     use crate::signers::browser::{js_err_msg, random_bytes, set};
     use crate::types::NostrAuthError;
 
@@ -161,8 +163,10 @@ mod imp {
 
     /// Set a new controller's signal on the outer options object, not on `publicKey`.
     fn abort_guard(options: &Object) -> Result<AbortOnDrop, NostrAuthError> {
-        let controller = web_sys::AbortController::new()
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+        let controller = web_sys::AbortController::new().map_err(|e| {
+            debug!("passkey: no AbortController");
+            NostrAuthError::PasskeyFailed(js_err_msg(&e))
+        })?;
         set(options, "signal", &controller.signal());
         Ok(AbortOnDrop(controller))
     }
@@ -179,6 +183,10 @@ mod imp {
 
     impl Pending {
         pub async fn finish(self) -> Result<PasskeySession, NostrAuthError> {
+            debug!(
+                creating = self.create_rp_id.is_some(),
+                "passkey: waiting for the ceremony"
+            );
             let credential = await_credential(self.credential).await?;
             let Some(rp_id) = self.create_rp_id else {
                 return derive_from_credential(&credential);
@@ -187,10 +195,14 @@ mod imp {
                 match prf_outcome(&credential)? {
                     PrfOutcome::Output(prf_bytes) => session_from_prf(&credential, &prf_bytes),
                     PrfOutcome::EnabledWithoutOutput => {
+                        debug!("passkey: PRF enabled without output; following up with get");
                         let raw_id = credential_id_of(&credential)?;
                         follow_up_get(&rp_id, &raw_id).await
                     }
-                    PrfOutcome::Unavailable => Err(NostrAuthError::PasskeyNotSupported),
+                    PrfOutcome::Unavailable => {
+                        debug!("passkey: PRF unavailable after create");
+                        Err(NostrAuthError::PasskeyNotSupported)
+                    }
                 }
             };
             created.await.map_err(follow_up_error)
@@ -205,6 +217,7 @@ mod imp {
 
     /// The credential now exists, so a failed follow-up must not invite another `create`.
     fn follow_up_error(error: NostrAuthError) -> NostrAuthError {
+        debug!(error = %error, "passkey: follow-up after create failed");
         let inner = match error {
             NostrAuthError::PasskeyNotSupported => return error,
             NostrAuthError::PasskeyFailed(inner) => inner,
@@ -218,7 +231,7 @@ mod imp {
     async fn await_credential(credential: JsFuture) -> Result<JsValue, NostrAuthError> {
         credential.await.map_err(|e| {
             let message = js_err_msg(&e);
-            tracing::error!(%message, "passkey ceremony failed");
+            debug!(name = js_err_name(&e), %message, "passkey: ceremony failed");
             NostrAuthError::PasskeyFailed(message)
         })
     }
@@ -232,12 +245,14 @@ mod imp {
         };
         if !present(&navigator, "credentials") || !present(&js_sys::global(), "PublicKeyCredential")
         {
+            debug!("passkey: WebAuthn is not available");
             return Err(NostrAuthError::PasskeyNotSupported);
         }
         Ok(navigator.credentials())
     }
 
     pub(super) fn begin_create(rp_id: &str, rp_name: &str) -> Result<Pending, NostrAuthError> {
+        debug!(rp_id, "passkey: starting create");
         let credentials = credentials_container()?;
 
         // Not linked to the Nostr key: WebAuthn bookkeeping only.
@@ -286,7 +301,10 @@ mod imp {
 
         let promise = credentials
             .create_with_options(&options.unchecked_into())
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+            .map_err(|e| {
+                debug!("passkey: the browser refused create");
+                NostrAuthError::PasskeyFailed(js_err_msg(&e))
+            })?;
 
         Ok(Pending {
             credential: JsFuture::from(promise),
@@ -299,6 +317,11 @@ mod imp {
         rp_id: &str,
         credential_id: Option<&[u8]>,
     ) -> Result<Pending, NostrAuthError> {
+        debug!(
+            rp_id,
+            restricted = credential_id.is_some(),
+            "passkey: starting get"
+        );
         let credentials = credentials_container()?;
 
         let options = Object::new();
@@ -343,7 +366,10 @@ mod imp {
 
         let promise = credentials
             .get_with_options(&options.unchecked_into())
-            .map_err(|e| NostrAuthError::PasskeyFailed(js_err_msg(&e)))?;
+            .map_err(|e| {
+                debug!("passkey: the browser refused get");
+                NostrAuthError::PasskeyFailed(js_err_msg(&e))
+            })?;
 
         Ok(Pending {
             credential: JsFuture::from(promise),
@@ -366,9 +392,11 @@ mod imp {
             .ok()
             .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
         else {
+            debug!("passkey: the credential has no extension results");
             return Err(NostrAuthError::PasskeyNotSupported);
         };
         let extensions = results_fn.call0(credential).map_err(|e| {
+            debug!("passkey: reading the extension results failed");
             NostrAuthError::PasskeyFailed(format!(
                 "getClientExtensionResults failed: {}",
                 js_err_msg(&e)
@@ -376,9 +404,11 @@ mod imp {
         })?;
 
         let Ok(prf) = Reflect::get(&extensions, &"prf".into()) else {
+            debug!("passkey: no PRF extension result");
             return Ok(PrfOutcome::Unavailable);
         };
         let Ok(results) = Reflect::get(&prf, &"results".into()) else {
+            debug!("passkey: no PRF results");
             return Ok(PrfOutcome::Unavailable);
         };
 
@@ -395,6 +425,7 @@ mod imp {
         }
 
         let first = Reflect::get(&results, &"first".into()).map_err(|e| {
+            debug!("passkey: reading the PRF output failed");
             NostrAuthError::PasskeyFailed(format!("no PRF first output: {}", js_err_msg(&e)))
         })?;
 
@@ -444,8 +475,10 @@ mod imp {
     }
 
     fn credential_id_of(credential: &JsValue) -> Result<Vec<u8>, NostrAuthError> {
-        let raw_id = Reflect::get(credential, &"rawId".into())
-            .map_err(|e| NostrAuthError::PasskeyFailed(format!("no rawId: {}", js_err_msg(&e))))?;
+        let raw_id = Reflect::get(credential, &"rawId".into()).map_err(|e| {
+            debug!("passkey: the credential has no rawId");
+            NostrAuthError::PasskeyFailed(format!("no rawId: {}", js_err_msg(&e)))
+        })?;
         buffer_bytes(&raw_id)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| NostrAuthError::PasskeyFailed("no rawId".into()))
@@ -453,6 +486,7 @@ mod imp {
 
     fn derive_from_credential(credential: &JsValue) -> Result<PasskeySession, NostrAuthError> {
         let PrfOutcome::Output(prf_bytes) = prf_outcome(credential)? else {
+            debug!("passkey: PRF output missing after get");
             return Err(NostrAuthError::PasskeyNotSupported);
         };
         session_from_prf(credential, &prf_bytes)
@@ -465,6 +499,7 @@ mod imp {
         let credential_id = credential_id_of(credential)?;
         let keys = keys_from_prf_output(prf_bytes)?;
         let public_key = keys.public_key();
+        debug!(pubkey = %public_key, "passkey: PRF output accepted; session derived");
 
         Ok(PasskeySession {
             public_key,
@@ -477,6 +512,7 @@ mod imp {
     /// identity.
     pub(super) fn keys_from_prf_output(prf_bytes: &[u8]) -> Result<Keys, NostrAuthError> {
         if prf_bytes.len() != 32 {
+            debug!("passkey: PRF output has the wrong length");
             return Err(NostrAuthError::PasskeyFailed(format!(
                 "PRF output must be 32 bytes, got {}",
                 prf_bytes.len()
@@ -485,8 +521,10 @@ mod imp {
 
         let digest = sha256_bytes(prf_bytes);
 
-        let secret_key = SecretKey::from_slice(&digest)
-            .map_err(|e| NostrAuthError::PasskeyFailed(e.to_string()))?;
+        let secret_key = SecretKey::from_slice(&digest).map_err(|e| {
+            debug!("passkey: the derived key is invalid");
+            NostrAuthError::PasskeyFailed(e.to_string())
+        })?;
 
         Ok(Keys::new(secret_key))
     }

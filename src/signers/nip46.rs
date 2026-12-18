@@ -313,6 +313,7 @@ mod imp {
     }
 
     pub(super) fn dismiss_auth_prompt() {
+        debug!("nip46: current approval link dismissed");
         PROMPTS.with(|prompts| prompts.update(PromptList::remove_current));
     }
 
@@ -326,10 +327,18 @@ mod imp {
 
     pub(super) fn register_auth_presenter() {
         PRESENTERS.with(|count| count.set(count.get().saturating_add(1)));
+        trace!(
+            presenters = PRESENTERS.with(Cell::get),
+            "nip46: approval presenter registered"
+        );
     }
 
     pub(super) fn unregister_auth_presenter() {
         PRESENTERS.with(|count| count.set(count.get().saturating_sub(1)));
+        trace!(
+            presenters = PRESENTERS.with(Cell::get),
+            "nip46: approval presenter unregistered"
+        );
     }
 
     fn presenter_mounted() -> bool {
@@ -343,6 +352,7 @@ mod imp {
     fn remove_prompt(id: &str) {
         PROMPTS.with(|prompts| {
             if prompts.with_untracked(|list| list.has(id)) {
+                debug!("nip46: approval link removed");
                 prompts.update(|list| {
                     list.remove(id);
                 });
@@ -431,6 +441,7 @@ mod imp {
         /// than a lost socket. Handlers stay alive until `Connection` drops; every socket's hooks
         /// are already cleared by then.
         pub(super) fn close(&self) {
+            debug!("nip46: session closed");
             self.closed.set(true);
             let effects = self.inflight.borrow_mut().fail_session_closed();
             run_effects(effects, None);
@@ -449,6 +460,7 @@ mod imp {
         /// `CLOSING` with no close event yet, and closing it here clears `onclose`, so its entries
         /// must fail now or they wait out their deadlines.
         fn retire_socket(&self, ws: &web_sys::WebSocket, replaced: bool) {
+            debug!(replaced, "nip46: relay socket retired");
             let current = self.ws.borrow().as_ref() == Some(ws);
             if current {
                 *self.ws.borrow_mut() = None;
@@ -527,10 +539,24 @@ mod imp {
     fn run_effects(effects: Vec<Effect<RpcWaker>>, ws: Option<&web_sys::WebSocket>) {
         for effect in effects {
             match effect {
-                Effect::Settle { waker, outcome } => waker.wake(outcome),
-                Effect::Prompt { request_id, url } => show_prompt(request_id, url),
+                Effect::Settle { waker, outcome } => {
+                    trace!(
+                        ok = outcome.is_ok(),
+                        failure = outcome.as_ref().err().map(RpcFailure::kind),
+                        "nip46: request settled"
+                    );
+                    waker.wake(outcome);
+                }
+                Effect::Prompt { request_id, url } => {
+                    debug!(
+                        host = super::auth_url_host(url.as_str()),
+                        "nip46: approval link shown"
+                    );
+                    show_prompt(request_id, url);
+                }
                 Effect::CloseSocket => {
                     if let Some(ws) = ws {
+                        debug!("nip46: closing the relay socket");
                         close_socket(ws);
                     }
                 }
@@ -553,7 +579,16 @@ mod imp {
         timeout_secs: u32,
         perms: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
-        let target = parse_bunker_uri(uri, page_overlay())?;
+        let target = parse_bunker_uri(uri, page_overlay());
+        #[cfg(feature = "tracing")]
+        if let Err(e) = &target {
+            debug!(error = %e, "nip46: the bunker URI was refused");
+        }
+        let target = target?;
+        debug!(
+            relays = target.relays.len(),
+            timeout_secs, "nip46: pairing started"
+        );
         let handshake = Handshake::Pair {
             secret: target.secret.clone(),
         };
@@ -570,9 +605,20 @@ mod imp {
         timeout_secs: u32,
         client_secret_hex: &str,
     ) -> Result<BunkerSession, NostrAuthError> {
-        let secret_key = SecretKey::from_hex(client_secret_hex)
-            .map_err(|e| NostrAuthError::BunkerConnectionFailed(e.to_string()))?;
-        let target = parse_bunker_uri(uri_without_secret, page_overlay())?;
+        let secret_key = SecretKey::from_hex(client_secret_hex).map_err(|e| {
+            debug!("nip46: the stored session key is unreadable");
+            NostrAuthError::BunkerConnectionFailed(e.to_string())
+        })?;
+        let target = parse_bunker_uri(uri_without_secret, page_overlay());
+        #[cfg(feature = "tracing")]
+        if let Err(e) = &target {
+            debug!(error = %e, "nip46: the stored bunker URI was refused");
+        }
+        let target = target?;
+        debug!(
+            relays = target.relays.len(),
+            timeout_secs, "nip46: reconnect started"
+        );
         BunkerSession::connect_with_keys(
             target,
             timeout_secs,
@@ -588,13 +634,20 @@ mod imp {
         event_json: &str,
     ) -> Result<String, NostrAuthError> {
         let request = prepare(event_json, session.public_key)?;
+        debug!(kind = request.kind.as_u16(), "nip46: sign request");
         let returned = session
             .send_rpc(&NostrConnectRequest::SignEvent(request.clone()))
             .await
             .and_then(signed_event_result)
             .map_err(RpcFailure::into_signing_error)?;
-        let checked = checked_event(&request, session.public_key, &returned)?;
+        let checked = checked_event(&request, session.public_key, &returned).inspect_err(|_| {
+            debug!(
+                kind = request.kind.as_u16(),
+                "nip46: the signed event was refused"
+            );
+        })?;
         session.conn.proven.set(true);
+        debug!(kind = request.kind.as_u16(), "nip46: signed event verified");
         Ok(checked)
     }
 
@@ -628,10 +681,12 @@ mod imp {
             }
             let (woken, slot, waker) = wake_pair();
             if let Some(attempt) = gate.join(waker) {
+                trace!("nip46: leading a shared attempt");
                 let result = lead().await;
                 attempt.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
                 return result;
             }
+            trace!("nip46: following a shared attempt");
             if let Some(secs) = wait_secs {
                 let timer = RpcTimer::start(secs);
                 let _ = JsFuture::from(Promise::race(&Array::of2(&woken, timer.fired()))).await;
@@ -643,9 +698,15 @@ mod imp {
                 return Err(closed_error());
             }
             match outcome {
-                None => return Err(NostrAuthError::BunkerTimeout),
+                None => {
+                    debug!("nip46: a follower gave up waiting for the shared attempt");
+                    return Err(NostrAuthError::BunkerTimeout);
+                }
                 Some(Err(NostrAuthError::BunkerConnectionFailed(m)))
-                    if m == RECONNECT_CANCELLED => {}
+                    if m == RECONNECT_CANCELLED =>
+                {
+                    trace!("nip46: the leader was cancelled; retaking the lead");
+                }
                 Some(Err(e)) => return Err(e),
                 Some(Ok(())) => return adopt(),
             }
@@ -656,6 +717,7 @@ mod imp {
     /// signature. Concurrent callers share one challenge, so a signer that prompts per request asks
     /// once.
     async fn ensure_proven(session: &BunkerSession) -> Result<(), NostrAuthError> {
+        trace!(proven = session.conn.proven.get(), "nip46: proof check");
         single_flight(
             &session.conn.proof_lock,
             &session.conn.closed,
@@ -668,6 +730,7 @@ mod imp {
     }
 
     async fn prove(session: &BunkerSession) -> Result<(), NostrAuthError> {
+        debug!("nip46: asking the signer to prove it holds the key");
         let challenge = UnsignedEvent::new(
             session.public_key,
             now_timestamp(),
@@ -675,7 +738,7 @@ mod imp {
             [Tag::custom("challenge", [hex_of(&random_bytes(32))])],
             "leptos-nostr-auth: confirm this signer holds the key",
         );
-        match sign_event(session, &challenge.as_json()).await {
+        let outcome = match sign_event(session, &challenge.as_json()).await {
             Ok(_) => Ok(()),
             Err(NostrAuthError::SigningFailed(why)) => Err(NostrAuthError::EncryptionFailed(
                 format!("{PROOF_FAILED}: {why}"),
@@ -684,7 +747,9 @@ mod imp {
                 Err(NostrAuthError::EncryptionFailed(PROOF_FAILED.into()))
             }
             Err(other) => Err(other),
-        }
+        };
+        debug!(proven = outcome.is_ok(), "nip46: proof finished");
+        outcome
     }
 
     /// The same size check `send_on` applies, run first so no proof is asked for a refused call.
@@ -694,6 +759,7 @@ mod imp {
     ) -> Result<(), RpcFailure> {
         let message = request_message(generate_request_id(), request, &session.perms);
         if message_too_large(&message) {
+            debug!(method = %request.method(), "nip46: request too large; nothing sent");
             Err(RpcFailure::TooLarge)
         } else {
             Ok(())
@@ -705,6 +771,7 @@ mod imp {
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!("nip46: nip44 encrypt request");
         refuse_oversize(
             session,
             &NostrConnectRequest::Nip44Encrypt {
@@ -730,6 +797,7 @@ mod imp {
         peer: &PublicKey,
         ciphertext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!("nip46: nip44 decrypt request");
         refuse_oversize(
             session,
             &NostrConnectRequest::Nip44Decrypt {
@@ -780,6 +848,11 @@ mod imp {
             for relay in &transport.relays {
                 match transport.handshake_on(relay, &handshake, &mut paired).await {
                     Ok((public_key, ws)) => {
+                        debug!(
+                            relay = super::auth_url_host(relay.as_str()),
+                            pubkey = %public_key,
+                            "nip46: handshake finished"
+                        );
                         *transport.conn.ws.borrow_mut() = Some(ws);
                         rotate_to_front(&mut relays, relay);
                         let bunker_uri = persisted_uri(&remote, &relays)?;
@@ -791,12 +864,27 @@ mod imp {
                         });
                     }
                     Err(failure) => {
+                        debug!(
+                            relay = super::auth_url_host(relay.as_str()),
+                            failure = failure.kind(),
+                            "nip46: handshake failed on a relay"
+                        );
                         if let Some(stop) = failures.record(failure) {
+                            debug!("nip46: not trying another relay");
                             return Err(stop.into_connect_error());
+                        }
+                        #[cfg(feature = "tracing")]
+                        if transport
+                            .relays
+                            .last()
+                            .is_some_and(|last| !core::ptr::eq(last, relay))
+                        {
+                            warn!("nip46: trying the next relay");
                         }
                     }
                 }
             }
+            debug!("nip46: every relay failed");
             Err(failures.finish().into_connect_error())
         }
 
@@ -809,6 +897,7 @@ mod imp {
         ) -> Result<(PublicKey, web_sys::WebSocket), RpcFailure> {
             let attempt = self.open_relay(relay).await.map_err(RpcFailure::Socket)?;
             if needs_connect(handshake, *paired) {
+                debug!("nip46: sending connect");
                 let request = connect_request(handshake, self.remote_pubkey);
                 let secret = match handshake {
                     Handshake::Pair { secret } => secret.as_deref(),
@@ -817,6 +906,7 @@ mod imp {
                 connect_result(self.send_on(&attempt.ws, &request).await?, secret)?;
                 *paired = true;
             }
+            debug!("nip46: asking for the signer's public key");
             let public_key = public_key_result(
                 self.send_on(&attempt.ws, &NostrConnectRequest::GetPublicKey)
                     .await?,
@@ -853,6 +943,7 @@ mod imp {
         /// Only called from `ensure_ws`, which serializes concurrent callers.
         async fn do_reconnect(&self) -> Result<web_sys::WebSocket, NostrAuthError> {
             let old_ws = self.conn.ws.borrow().clone();
+            debug!(had_socket = old_ws.is_some(), "nip46: reconnecting");
             if let Some(old_ws) = old_ws {
                 self.conn
                     .retire_socket(&old_ws, old_ws.ready_state() == web_sys::WebSocket::OPEN);
@@ -865,11 +956,22 @@ mod imp {
                 }
                 match opened {
                     Ok(attempt) => {
+                        debug!(
+                            relay = super::auth_url_host(relay.as_str()),
+                            "nip46: reconnected"
+                        );
                         let ws = attempt.disarm();
                         *self.conn.ws.borrow_mut() = Some(ws.clone());
                         return Ok(ws);
                     }
-                    Err(e) => last = e,
+                    Err(e) => {
+                        warn!(
+                            relay = super::auth_url_host(relay.as_str()),
+                            error = %e,
+                            "nip46: reconnect failed on a relay"
+                        );
+                        last = e;
+                    }
                 }
             }
             Err(last)
@@ -880,8 +982,15 @@ mod imp {
             reason = "the error text quotes the relay URL, which can carry credentials"
         )]
         async fn open_relay(&self, relay: &RelayUrl) -> Result<AttemptGuard, NostrAuthError> {
-            let ws = web_sys::WebSocket::new(relay.as_str())
-                .map_err(|_| NostrAuthError::BunkerConnectionFailed(RELAY_URL_REFUSED.into()))?;
+            debug!(
+                relay = super::auth_url_host(relay.as_str()),
+                timeout_secs = self.timeout_secs,
+                "nip46: opening a relay socket"
+            );
+            let ws = web_sys::WebSocket::new(relay.as_str()).map_err(|_| {
+                debug!("nip46: the browser refused the relay URL");
+                NostrAuthError::BunkerConnectionFailed(RELAY_URL_REFUSED.into())
+            })?;
             let attempt = AttemptGuard {
                 ws: ws.clone(),
                 armed: true,
@@ -919,11 +1028,14 @@ mod imp {
             ws.set_onerror(None);
 
             if let Err(e) = opened {
+                debug!("nip46: the relay socket errored while opening");
                 return Err(NostrAuthError::BunkerConnectionFailed(js_err_msg(&e)));
             }
             if ws.ready_state() != web_sys::WebSocket::OPEN {
+                debug!("nip46: the relay socket did not open in time");
                 return Err(NostrAuthError::BunkerTimeout);
             }
+            debug!("nip46: relay socket open; subscribing");
 
             ws.send_with_str(&subscribe_frame(self.client_keys.public_key()))
                 .map_err(|e| NostrAuthError::BunkerConnectionFailed(js_err_msg(&e)))?;
@@ -939,12 +1051,15 @@ mod imp {
             let on_message = Closure::<dyn FnMut(_)>::new(move |e: web_sys::MessageEvent| {
                 let raw = e.data();
                 let Some(text) = raw.dyn_ref::<js_sys::JsString>() else {
+                    trace!("nip46: dropped a non-text frame");
                     return;
                 };
                 if text.length() as usize > MAX_FRAME_CHARS {
+                    debug!(len = text.length(), "nip46: dropped an oversize frame");
                     return;
                 }
                 let Some(data) = text.as_string() else {
+                    trace!("nip46: dropped an unreadable frame");
                     return;
                 };
                 let effects = inflight.borrow_mut().on_frame(&data, &peer);
@@ -955,6 +1070,7 @@ mod imp {
             });
             let inflight = Rc::clone(&self.conn.inflight);
             let on_close = Closure::<dyn FnMut(_)>::new(move |_: web_sys::Event| {
+                debug!("nip46: relay socket closed");
                 let effects = inflight.borrow_mut().fail_socket_lost();
                 run_effects(effects, None);
             });
@@ -988,18 +1104,30 @@ mod imp {
         /// from the one it opened, and cannot reach `ensure_ws`.
         async fn send_on(&self, ws: &web_sys::WebSocket, request: &NostrConnectRequest) -> Outcome {
             if ws.ready_state() != web_sys::WebSocket::OPEN {
+                debug!("nip46: the relay socket is not open");
                 return Err(RpcFailure::Socket(NostrAuthError::BunkerConnectionFailed(
                     "relay socket is not open".into(),
                 )));
             }
             let id = generate_request_id();
+            #[cfg(feature = "tracing")]
+            let started = js_sys::Date::now();
             let message = request_message(id.clone(), request, &self.perms);
             let event = request_event(
                 &self.client_keys,
                 self.remote_pubkey,
                 &message,
                 now_timestamp(),
-            )?;
+            );
+            #[cfg(feature = "tracing")]
+            if let Err(failure) = &event {
+                debug!(
+                    method = %request.method(),
+                    failure = failure.kind(),
+                    "nip46: request could not be built"
+                );
+            }
+            let event = event?;
 
             let (woken, slot, waker): (_, _, RpcWaker) = wake_pair();
             self.conn
@@ -1008,7 +1136,9 @@ mod imp {
                 .insert(id.clone(), request.method(), event.id, waker);
             let _guard = RequestGuard::new(Rc::clone(&self.conn.inflight), id.clone());
 
+            debug!(method = %request.method(), "nip46: request sent");
             ws.send_with_str(&event_frame(&event)).map_err(|e| {
+                debug!("nip46: the socket refused the frame");
                 RpcFailure::Socket(NostrAuthError::BunkerConnectionFailed(js_err_msg(&e)))
             })?;
 
@@ -1018,6 +1148,13 @@ mod imp {
                 let race = Promise::race(&Array::of2(&woken, timer.fired()));
                 let _ = JsFuture::from(race).await;
                 if let Some(outcome) = slot.borrow_mut().take() {
+                    debug!(
+                        method = %request.method(),
+                        elapsed_ms = js_sys::Date::now() - started,
+                        ok = outcome.is_ok(),
+                        failure = outcome.as_ref().err().map(RpcFailure::kind),
+                        "nip46: request answered"
+                    );
                     return outcome;
                 }
                 let mut inflight = self.conn.inflight.borrow_mut();
@@ -1026,11 +1163,30 @@ mod imp {
                         .with_untracked(|list| inflight.on_deadline(&id, presenter_mounted(), list))
                 });
                 match action {
-                    DeadlineAction::Extend => wait_secs = AUTH_URL_TIMEOUT_SECS,
+                    DeadlineAction::Extend => {
+                        debug!(
+                            method = %request.method(),
+                            extra_secs = AUTH_URL_TIMEOUT_SECS,
+                            "nip46: waiting for the user to approve"
+                        );
+                        wait_secs = AUTH_URL_TIMEOUT_SECS;
+                    }
                     DeadlineAction::Timeout { signer_answered } => {
+                        debug!(
+                            method = %request.method(),
+                            elapsed_ms = js_sys::Date::now() - started,
+                            signer_answered,
+                            "nip46: request timed out"
+                        );
                         return Err(inflight.timeout_failure(signer_answered));
                     }
-                    DeadlineAction::AuthRequired => return Err(RpcFailure::AuthRequired),
+                    DeadlineAction::AuthRequired => {
+                        debug!(
+                            method = %request.method(),
+                            "nip46: approval needed and no modal is mounted"
+                        );
+                        return Err(RpcFailure::AuthRequired);
+                    }
                 }
             }
         }

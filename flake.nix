@@ -126,6 +126,7 @@
             doCheck = false;
           };
           withNsec = args: args // { cargoExtraArgs = args.cargoExtraArgs + ",insecure_nsec_input"; };
+          withTracing = args: args // { cargoExtraArgs = args.cargoExtraArgs + ",tracing"; };
           leaf = {
             doInstallCargoArtifacts = false;
           };
@@ -213,6 +214,12 @@
             clippy-csr = clippy csrArgs csrArtifacts "--all-targets";
             clippy-csr-nsec = clippy (withNsec csrArgs) csrArtifacts "--all-targets";
             clippy-native = clippy nativeArgs nativeArtifacts "--all-targets";
+            clippy-ssr-tracing = clippy (withTracing (withNsec ssrArgs)) ssrArtifacts "--all-targets";
+            clippy-hydrate-tracing = clippy (withTracing (withNsec hydrateArgs)) hydrateArtifacts "";
+            clippy-csr-tracing = clippy (withTracing (withNsec csrArgs)) csrArtifacts "--all-targets";
+            clippy-native-tracing = clippy (
+              nativeArgs // { cargoExtraArgs = nativeArgs.cargoExtraArgs + " --features tracing"; }
+            ) nativeArtifacts "--all-targets";
 
             doc = craneLib.cargoDoc (
               withNsec ssrArgs

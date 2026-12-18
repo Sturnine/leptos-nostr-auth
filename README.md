@@ -22,6 +22,7 @@ Rust 1.89 or later. Enable one render mode:
 | `hydrate` | The browser build of an SSR app |
 | `ssr` | The server build of an SSR app. Every browser call returns an error there, and restore runs only in the browser after hydration |
 | `insecure_nsec_input` | Optional raw `nsec`/hex key paste. See [Raw nsec paste](#raw-nsec-paste) |
+| `tracing` | Emits `tracing` events for each auth step. See [Debugging](#debugging) |
 
 ```toml
 [dependencies]
@@ -507,6 +508,28 @@ keys and plaintext on key sessions, and every clone you hold.
 Clearing a field does not undo a paste: treat a secret pasted into the wrong field as exposed.
 Logout ends use of a key; it does not prove memory is clean.
 
+## Debugging
+
+Enable the `tracing` feature, usually only in development, to get an event for each auth step:
+
+```toml
+leptos-nostr-auth = { version = "0.5", features = ["csr", "tracing"] }
+```
+
+Events use targets under `leptos_nostr_auth` (the module paths), at `trace` for per-frame detail,
+`debug` for steps and `warn` for recovered failures. The crate never writes to the console, so
+install a subscriber that does, such as [`tracing-web`](https://crates.io/crates/tracing-web) in the
+browser, and filter on those targets.
+
+Without the feature nothing is compiled in. To strip the events from a release build while keeping
+the feature on, enable `tracing`'s `release_max_level_off`. It is global: it strips every crate's
+events in the app, not just this crate's.
+
+Secrets are never logged: not keys, passwords, bunker secrets, NIP-46 payloads, event content or
+passkey data. Events carry public keys, relay hosts, event kinds, method names, durations, the
+storage key and `rp_id`, and error messages, including sanitized signer and extension text. Events
+emitted inside the ncryptsec web worker reach only a subscriber installed in that worker.
+
 ## Release profile
 
 Cargo reads `[profile.*]` only from your workspace root. For a small wasm bundle:
@@ -546,8 +569,8 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 - With `ncryptsec_worker_url` set, a worker that does not start is now
   `NostrAuthError::NcryptsecWorkerFailed` instead of a decrypt on the main thread. Check that the
   URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
-- The crate no longer writes to the console. A passkey ceremony's error goes to `tracing`, and a
-  failed restore is in `restore_error` as before.
+- The crate never writes to the console. Errors are returned, and a failed restore is in
+  `restore_error` as before. To see each step, see [Debugging](#debugging).
 - A saved session is read from storage when a login or a restore lands, not from a copy made at
   mount, so two providers sharing a storage key no longer act on a stale value. The stored record
   is no longer rewritten on load.

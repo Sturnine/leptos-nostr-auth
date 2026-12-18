@@ -22,6 +22,9 @@ ssr     = ["leptos/ssr", "leptos-use-event-listener/ssr", "leptos-use-window/ssr
 hydrate = ["leptos/hydrate"]
 csr     = ["leptos/csr"]
 
+# Emits `tracing` events for each auth step; never secrets
+tracing = ["dep:tracing"]
+
 [dependencies]
 leptos = { version = "0.8", default-features = false }
 
@@ -74,7 +77,7 @@ base64     = { version = "0.23", features = ["alloc"] }
 
 thiserror = "2"
 
-tracing = { version = "0.1", default-features = false }
+tracing = { version = "0.1", default-features = false, optional = true }
 
 # Makes non-Send types (Rc, web-sys objects) usable in Leptos signals on WASM.
 # Safe because WASM is single-threaded; SendWrapper panics on cross-thread access.

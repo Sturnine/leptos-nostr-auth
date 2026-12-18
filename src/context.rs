@@ -232,6 +232,14 @@ pub fn NostrAuthProvider(
     children: Children,
 ) -> impl IntoView {
     let config = config.unwrap_or_default();
+    debug!(
+        storage_key = %config.storage_key,
+        persist_session = config.persist_session,
+        allowed_methods = config.allowed_methods.len(),
+        bunker_timeout_secs = config.bunker_timeout_secs,
+        ncryptsec_worker = config.ncryptsec_worker_url.is_some(),
+        "auth provider mounted"
+    );
     let cfg = StoredValue::new(config);
 
     let (auth, set_auth) = signal(None::<AuthResult>);
@@ -261,12 +269,20 @@ pub fn NostrAuthProvider(
     on_cleanup(move || {
         restore_handle.with_value(|handle| {
             if let Some(handle) = handle {
+                #[cfg(feature = "tracing")]
+                if restoring.get_untracked() {
+                    debug!("aborting the running restore");
+                }
                 handle.abort();
             }
         });
     });
 
     let cancel_restore = move || {
+        #[cfg(feature = "tracing")]
+        if restoring.get_untracked() {
+            debug!("cancelling the running restore");
+        }
         restore_handle.with_value(|handle| {
             if let Some(handle) = handle {
                 handle.abort();
@@ -297,6 +313,7 @@ pub fn NostrAuthProvider(
             )
         });
         if logged_out {
+            debug!("another tab removed the stored session; logging out");
             if attempt.cancel() {
                 set_show_modal.set(false);
             }
@@ -310,6 +327,12 @@ pub fn NostrAuthProvider(
         let landed = restore_lands(stored.as_ref(), &result);
         match result {
             Ok(result) => {
+                debug!(
+                    method = result.method_name(),
+                    pubkey = %result.public_key(),
+                    landed,
+                    "restore finished"
+                );
                 if landed {
                     replace_auth(auth, set_auth, Some(result));
                 } else {
@@ -317,7 +340,10 @@ pub fn NostrAuthProvider(
                 }
                 set_restore_error.set(None);
             }
-            Err(e) => set_restore_error.set(Some(e)),
+            Err(e) => {
+                debug!(error = %e, "restore failed");
+                set_restore_error.set(Some(e));
+            }
         }
         set_restoring.set(false);
         landed
@@ -331,6 +357,10 @@ pub fn NostrAuthProvider(
         match (plan_for(session.as_ref()), session) {
             (RestorePlan::Restore, Some(session)) => {
                 let timeout = cfg.with_value(|c| c.bunker_timeout_secs);
+                debug!(
+                    method = session.method.login_method().name(),
+                    "restoring the stored session"
+                );
                 let (handle, registration) = AbortHandle::new_pair();
                 restore_handle.set_value(Some(handle));
                 set_restoring.set(true);
@@ -343,14 +373,20 @@ pub fn NostrAuthProvider(
                 });
             }
             (RestorePlan::AwaitClick | RestorePlan::AwaitPassword, Some(session)) => {
+                debug!(
+                    method = session.method.login_method().name(),
+                    "stored session waits for the login click or password"
+                );
                 if let Err(e) = awaited_session(&session) {
+                    debug!(error = %e, "stored session can never restore");
                     set_restore_error.set(Some(e));
                 }
             }
             (RestorePlan::NotAllowed, _) => {
+                debug!("stored method is not in allowed_methods");
                 set_restore_error.set(Some(NostrAuthError::RestoreMethodNotAllowed));
             }
-            _ => {}
+            _ => debug!("no stored session to restore"),
         }
     });
 
@@ -372,6 +408,7 @@ pub fn NostrAuthProvider(
                 .cloned()
         });
         let Some(session) = session else {
+            debug!(may_prompt, "show_login opens the login modal");
             set_show_modal.set(true);
             return;
         };
@@ -381,6 +418,7 @@ pub fn NostrAuthProvider(
             .with_value(|c| begin_passkey_restore(&session, &effective_rp_id(c.rp_id.as_deref())));
         match begun {
             Ok(pending) => {
+                debug!("show_login restores the stored passkey");
                 let (handle, registration) = AbortHandle::new_pair();
                 restore_handle.set_value(Some(handle));
                 set_restore_error.set(None);
@@ -389,12 +427,14 @@ pub fn NostrAuthProvider(
                     if let Ok(result) = Abortable::new(pending.finish(), registration).await
                         && !land_restore(result)
                     {
+                        debug!("passkey restore did not land; opening the login modal");
                         set_show_modal.set(true);
                     }
                 });
             }
             Err(e) => {
                 land_restore(Err(e));
+                debug!("passkey restore could not start; opening the login modal");
                 set_show_modal.set(true);
             }
         }
@@ -423,6 +463,7 @@ pub fn NostrAuthProvider(
     .into();
 
     let logout = Callback::new(move |(): ()| {
+        debug!("logout");
         attempt.cancel();
         set_show_modal.set(false);
         cancel_restore();
@@ -444,13 +485,20 @@ pub fn NostrAuthProvider(
     });
 
     let on_auth_callback = Callback::new(move |result: AuthResult| {
+        debug!(
+            method = result.method_name(),
+            pubkey = %result.public_key(),
+            "login completed"
+        );
         cancel_restore();
         let next = result.to_persisted_session();
         let stored = cfg.with_value(|c| read_session(&c.storage_key));
         let persist = cfg.with_value(|c| c.persist_session);
         let action = login_storage_action(persist, stored.as_ref(), &result.public_key(), next);
         match action {
-            LoginStorageAction::Keep => {}
+            LoginStorageAction::Keep => {
+                debug!("keeping the stored session: not persistable here, or persistence is off");
+            }
             LoginStorageAction::Overwrite {
                 session,
                 clear_on_failure,
@@ -458,16 +506,23 @@ pub fn NostrAuthProvider(
                 if cfg.with_value(|c| write_session(&c.storage_key, &session)) {
                     set_stored_session.set(Some(session));
                 } else if clear_on_failure {
+                    warn!("saving the session failed; removing the stored one");
                     delete_stored_session();
+                } else {
+                    warn!("saving the session failed; keeping the stored one");
                 }
             }
-            LoginStorageAction::Clear => delete_stored_session(),
+            LoginStorageAction::Clear => {
+                debug!("removing the stored session: it belongs to another identity");
+                delete_stored_session();
+            }
         }
         replace_auth(auth, set_auth, Some(result));
         set_show_modal.set(false);
     });
 
     let on_close_callback = Callback::new(move |(): ()| {
+        debug!("login modal closed");
         set_show_modal.set(false);
     });
 

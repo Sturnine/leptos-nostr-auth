@@ -14,15 +14,17 @@ pub(super) fn prepare(
     session: PublicKey,
 ) -> Result<UnsignedEvent, NostrAuthError> {
     let mut value: serde_json::Value = serde_json::from_str(event_json).map_err(|e| {
+        debug!("event: the request is not valid JSON");
         NostrAuthError::Serialization(format!(
             "event is not valid JSON at line {}, column {}",
             e.line(),
             e.column()
         ))
     })?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| NostrAuthError::Serialization("event must be a JSON object".into()))?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        debug!("event: the request is not a JSON object");
+        NostrAuthError::Serialization("event must be a JSON object".into())
+    })?;
     object
         .entry("pubkey")
         .or_insert_with(|| session.to_hex().into());
@@ -31,14 +33,17 @@ pub(super) fn prepare(
         reason = "the serde error text quotes event values"
     )]
     let unsigned: UnsignedEvent = serde_json::from_value(value).map_err(|_| {
+        debug!("event: fields are missing or have the wrong type");
         NostrAuthError::Serialization("event fields are missing or have the wrong type".into())
     })?;
     if unsigned.pubkey != session {
+        debug!("event: its pubkey differs from the session key");
         return Err(NostrAuthError::SigningFailed(
             "event pubkey differs from the session key".into(),
         ));
     }
     if unsigned.id.is_some_and(|id| id != unsigned.compute_id()) {
+        debug!("event: its id does not match its fields");
         return Err(NostrAuthError::SigningFailed(
             "event id does not match its fields".into(),
         ));
@@ -55,7 +60,10 @@ pub(super) fn checked_event(
     session: PublicKey,
     returned: &str,
 ) -> Result<String, NostrAuthError> {
-    let failed = |text: &str| Err(NostrAuthError::SigningFailed(text.to_owned()));
+    let failed = |text: &str| {
+        debug!(reason = text, "event: the signer's event was refused");
+        Err(NostrAuthError::SigningFailed(text.to_owned()))
+    };
     let Ok(event) = Event::from_json(returned) else {
         return failed("signer returned an invalid event");
     };
@@ -64,6 +72,7 @@ pub(super) fn checked_event(
     }
     // First, so a switched account reports the typed error even when other fields differ too.
     if event.pubkey != session {
+        debug!("event: the signer's event is from another key");
         return Err(NostrAuthError::SignerKeyMismatch);
     }
     if event.kind != request.kind {

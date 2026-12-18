@@ -143,30 +143,39 @@ mod imp {
         let value = match called {
             Ok(v) => v,
             Err(thrown) if method_is_callable(path) => {
+                debug!(method = path.join("."), "nip07: the call threw");
                 return Err(refused(js_err_msg(&thrown)));
             }
-            Err(_) => return Err(NostrAuthError::ExtensionNotFound),
+            Err(_) => {
+                debug!(method = path.join("."), "nip07: the method is missing");
+                return Err(NostrAuthError::ExtensionNotFound);
+            }
         };
         let (promise, resolve, _) = make_rpc_promise();
         let _ = resolve.call1(&JsValue::UNDEFINED, &value);
-        JsFuture::from(promise)
-            .await
-            .map_err(|e| refused(js_err_msg(&e)))
+        JsFuture::from(promise).await.map_err(|e| {
+            debug!(method = path.join("."), "nip07: the call was rejected");
+            refused(js_err_msg(&e))
+        })
     }
 
     pub(super) async fn get_public_key() -> Result<Nip07Handle, NostrAuthError> {
+        debug!("nip07: requesting the public key");
         let js_pk = settle(
             nostr_get_public_key(),
             &["window", "nostr", "getPublicKey"],
             NostrAuthError::ExtensionRejected,
         )
         .await?;
-        let hex = js_pk
-            .as_string()
-            .ok_or_else(|| NostrAuthError::ExtensionRejected("expected string pubkey".into()))?;
+        let hex = js_pk.as_string().ok_or_else(|| {
+            debug!("nip07: getPublicKey did not return a string");
+            NostrAuthError::ExtensionRejected("expected string pubkey".into())
+        })?;
         let Ok(public_key) = public_key_from_hex(&hex) else {
+            debug!("nip07: the extension returned an invalid public key");
             return Err(NostrAuthError::InvalidPublicKey(INVALID_KEY.into()));
         };
+        debug!(pubkey = %public_key, "nip07: public key received");
         Ok(Nip07Handle { public_key })
     }
 
@@ -180,19 +189,25 @@ mod imp {
     ) -> Result<Nip07Handle, NostrAuthError> {
         use core::pin::pin;
         use futures::future::{Either, select};
+        debug!(timeout_ms, "nip07: waiting for the extension");
         let timer = RpcTimer::start_ms(timeout_ms);
         let mut deadline = JsFuture::from(timer.fired().clone());
         while !method_is_callable(&["window", "nostr", "getPublicKey"]) {
+            trace!("nip07: window.nostr not injected yet");
             let probe = RpcTimer::start_ms(PROBE_MS);
             let probed = JsFuture::from(probe.fired().clone());
             if let Either::Right(_) = select(probed, &mut deadline).await {
+                debug!("nip07: window.nostr never appeared");
                 return Err(NostrAuthError::ExtensionNotFound);
             }
         }
         let answer = pin!(get_public_key());
         match select(answer, deadline).await {
             Either::Left((result, _)) => result,
-            Either::Right(_) => Err(NostrAuthError::ExtensionTimeout),
+            Either::Right(_) => {
+                debug!(timeout_ms, "nip07: the extension did not answer in time");
+                Err(NostrAuthError::ExtensionTimeout)
+            }
         }
     }
 
@@ -203,8 +218,11 @@ mod imp {
         event_json: &str,
     ) -> Result<String, NostrAuthError> {
         let request = prepare(event_json, handle.public_key)?;
-        let event = js_sys::JSON::parse(&request.as_json())
-            .map_err(|e| NostrAuthError::Serialization(js_err_msg(&e)))?;
+        debug!(kind = request.kind.as_u16(), "nip07: sign request");
+        let event = js_sys::JSON::parse(&request.as_json()).map_err(|e| {
+            debug!("nip07: the event cannot be parsed for the extension");
+            NostrAuthError::Serialization(js_err_msg(&e))
+        })?;
         let signed = settle(
             nostr_sign_event(&event),
             &["window", "nostr", "signEvent"],
@@ -215,13 +233,20 @@ mod imp {
             .ok()
             .and_then(|s| s.as_string())
             .unwrap_or_default();
-        checked_event(&request, handle.public_key, &returned)
+        let checked = checked_event(&request, handle.public_key, &returned);
+        debug!(
+            kind = request.kind.as_u16(),
+            signed = checked.is_ok(),
+            "nip07: sign finished"
+        );
+        checked
     }
 
     async fn ensure_account(handle: &Nip07Handle) -> Result<(), NostrAuthError> {
         if get_public_key().await?.public_key == handle.public_key {
             Ok(())
         } else {
+            debug!("nip07: the extension is on another account");
             Err(NostrAuthError::SignerKeyMismatch)
         }
     }
@@ -231,27 +256,35 @@ mod imp {
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!("nip07: nip44 encrypt request");
         if !method_is_callable(&["window", "nostr", "nip44", "encrypt"]) {
+            debug!("nip07: nip44.encrypt is missing");
             return Err(NostrAuthError::ExtensionNotFound);
         }
         ensure_account(handle).await?;
-        settle(
+        let result = settle(
             nostr_nip44_encrypt(&peer.to_hex(), plaintext),
             &["window", "nostr", "nip44", "encrypt"],
             NostrAuthError::EncryptionFailed,
         )
         .await?
         .as_string()
-        .ok_or_else(|| NostrAuthError::EncryptionFailed("expected string ciphertext".into()))
+        .ok_or_else(|| {
+            debug!("nip07: nip44.encrypt did not return a string");
+            NostrAuthError::EncryptionFailed("expected string ciphertext".into())
+        })
         .and_then(|ciphertext| {
             is_nip44_payload(&ciphertext)
                 .then_some(ciphertext)
                 .ok_or_else(|| {
+                    debug!("nip07: nip44.encrypt returned a non-NIP-44 payload");
                     NostrAuthError::EncryptionFailed(
                         "extension returned a non-NIP-44 payload".into(),
                     )
                 })
-        })
+        });
+        debug!(encrypted = result.is_ok(), "nip07: nip44 encrypt finished");
+        result
     }
 
     pub(super) async fn nip44_decrypt(
@@ -259,18 +292,25 @@ mod imp {
         peer: &PublicKey,
         ciphertext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!("nip07: nip44 decrypt request");
         if !method_is_callable(&["window", "nostr", "nip44", "decrypt"]) {
+            debug!("nip07: nip44.decrypt is missing");
             return Err(NostrAuthError::ExtensionNotFound);
         }
         ensure_account(handle).await?;
-        settle(
+        let result = settle(
             nostr_nip44_decrypt(&peer.to_hex(), ciphertext),
             &["window", "nostr", "nip44", "decrypt"],
             NostrAuthError::EncryptionFailed,
         )
         .await?
         .as_string()
-        .ok_or_else(|| NostrAuthError::EncryptionFailed("expected string plaintext".into()))
+        .ok_or_else(|| {
+            debug!("nip07: nip44.decrypt did not return a string");
+            NostrAuthError::EncryptionFailed("expected string plaintext".into())
+        });
+        debug!(decrypted = result.is_ok(), "nip07: nip44 decrypt finished");
+        result
     }
 }
 

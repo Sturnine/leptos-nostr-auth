@@ -69,8 +69,10 @@ impl AsyncSignEvent for AuthResult {
     reason = "the serde error text quotes event values"
 )]
 fn returned_event(json: String) -> Result<Event, NostrAuthError> {
-    Event::from_json(json)
-        .map_err(|_| NostrAuthError::SigningFailed("signer returned an invalid event".into()))
+    Event::from_json(json).map_err(|_| {
+        debug!("signer returned an invalid event");
+        NostrAuthError::SigningFailed("signer returned an invalid event".into())
+    })
 }
 
 /// Runs through [`AuthResult::nip44_encrypt`] and [`AuthResult::nip44_decrypt`], and returns

@@ -35,6 +35,8 @@
 //!
 //! - `csr`, `hydrate`, `ssr` — the Leptos render mode. Enable one per build; the server build of
 //!   an SSR app needs `ssr`, where every browser call returns an error.
+//! - `tracing` — emits `tracing` events for each auth step under targets in `leptos_nostr_auth`,
+//!   never secrets. See "Debugging" in the README.
 //! - `insecure_nsec_input` — adds raw nsec/hex key paste, shown only when
 //!   <code>[LoginMethod]::RawNsec</code> is in [`NostrAuthConfig::allowed_methods`]. Any XSS on the page can
 //!   steal a pasted key. Passkey and ncryptsec sessions also hold the raw key in wasm memory: see
@@ -43,6 +45,9 @@
 // Layout queries on the modal's view tree exceed the default depth limit under `ssr`.
 #![recursion_limit = "256"]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+#[macro_use]
+mod trace;
 
 /// Context provider and reactive auth state.
 pub mod context;

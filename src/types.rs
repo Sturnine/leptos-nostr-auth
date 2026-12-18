@@ -77,13 +77,17 @@ impl AuthResult {
     /// [`NostrAuthError::BunkerRelayRefused`], and a bunker request too large to send is
     /// [`NostrAuthError::SigningFailed`]. Match the variant, not the text.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
+        debug!(method = self.method_name(), "auth: sign_event requested");
         match self {
             Self::Extension(h) => h.sign_event(event_json).await,
             Self::Bunker(s) => s.sign_event(event_json).await,
             Self::Passkey(s) => s.sign_event(event_json),
-            Self::ReadOnly(_) => Err(NostrAuthError::SigningFailed(
-                "Read-only session cannot sign events".into(),
-            )),
+            Self::ReadOnly(_) => {
+                debug!("auth: a read-only session cannot sign");
+                Err(NostrAuthError::SigningFailed(
+                    "Read-only session cannot sign events".into(),
+                ))
+            }
             Self::Ncryptsec(s) => s.sign_event(event_json),
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsec(s) => s.sign_event(event_json),
@@ -114,11 +118,15 @@ impl AuthResult {
         peer: &PublicKey,
         plaintext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!(method = self.method_name(), "auth: nip44_encrypt requested");
         match self {
             Self::Extension(h) => h.nip44_encrypt(peer, plaintext).await,
             Self::Bunker(s) => s.nip44_encrypt(peer, plaintext).await,
             Self::Passkey(s) => s.nip44_encrypt(peer, plaintext),
-            Self::ReadOnly(_) => Err(NostrAuthError::EncryptionUnavailable),
+            Self::ReadOnly(_) => {
+                debug!("auth: a read-only session cannot encrypt");
+                Err(NostrAuthError::EncryptionUnavailable)
+            }
             Self::Ncryptsec(s) => s.nip44_encrypt(peer, plaintext),
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsec(s) => s.nip44_encrypt(peer, plaintext),
@@ -139,11 +147,15 @@ impl AuthResult {
         peer: &PublicKey,
         ciphertext: &str,
     ) -> Result<String, NostrAuthError> {
+        debug!(method = self.method_name(), "auth: nip44_decrypt requested");
         match self {
             Self::Extension(h) => h.nip44_decrypt(peer, ciphertext).await,
             Self::Bunker(s) => s.nip44_decrypt(peer, ciphertext).await,
             Self::Passkey(s) => s.nip44_decrypt(peer, ciphertext),
-            Self::ReadOnly(_) => Err(NostrAuthError::EncryptionUnavailable),
+            Self::ReadOnly(_) => {
+                debug!("auth: a read-only session cannot decrypt");
+                Err(NostrAuthError::EncryptionUnavailable)
+            }
             Self::Ncryptsec(s) => s.nip44_decrypt(peer, ciphertext),
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsec(s) => s.nip44_decrypt(peer, ciphertext),

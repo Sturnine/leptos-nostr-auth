@@ -9,6 +9,10 @@ fn check_cost(encrypted: &EncryptedSecretKey) -> Result<(), NostrAuthError> {
     let log_n = encrypted.log_n();
     let max = EncryptedSecretKey::MAX_LOG_N;
     if log_n > max {
+        debug!(
+            log_n,
+            max, "ncryptsec: scrypt cost above the supported maximum"
+        );
         return Err(NostrAuthError::InvalidNcryptsec(format!(
             "this key's scrypt cost (log_n {log_n}) is above the supported maximum of {max}; re-encrypt it with a lower log_n"
         )));
@@ -23,13 +27,17 @@ pub fn parse_ncryptsec(ncryptsec: &str) -> Result<EncryptedSecretKey, NostrAuthE
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nsec1"))
         || (pasted.len() == 64 && pasted.bytes().all(|b| b.is_ascii_hexdigit()))
     {
+        debug!("ncryptsec: the pasted value is an unencrypted secret key; discarded");
         return Err(NostrAuthError::InvalidNcryptsec(
             "this is an unencrypted secret key; it was not used or kept".into(),
         ));
     }
-    let encrypted = EncryptedSecretKey::from_bech32(ncryptsec)
-        .map_err(|e| NostrAuthError::InvalidNcryptsec(e.to_string()))?;
+    let encrypted = EncryptedSecretKey::from_bech32(ncryptsec).map_err(|e| {
+        debug!("ncryptsec: the value does not parse");
+        NostrAuthError::InvalidNcryptsec(e.to_string())
+    })?;
     check_cost(&encrypted)?;
+    trace!(log_n = encrypted.log_n(), "ncryptsec: parsed");
     Ok(encrypted)
 }
 
@@ -37,14 +45,18 @@ pub(super) fn decrypt_payload(
     encrypted: &[u8],
     password: &str,
 ) -> Result<SecretKey, NostrAuthError> {
-    let encrypted = EncryptedSecretKey::from_slice(encrypted)
-        .map_err(|e| NostrAuthError::InvalidNcryptsec(e.to_string()))?;
+    let encrypted = EncryptedSecretKey::from_slice(encrypted).map_err(|e| {
+        debug!("ncryptsec: the payload does not parse");
+        NostrAuthError::InvalidNcryptsec(e.to_string())
+    })?;
     // Runs ahead of nostr's own cap check so the message says how to fix it, and before any scrypt work.
     check_cost(&encrypted)?;
     encrypted.decrypt(password).map_err(|e| {
         if e.kind() == nostr::error::ErrorKind::Crypto {
+            debug!("ncryptsec: wrong password");
             NostrAuthError::WrongPassword
         } else {
+            debug!("ncryptsec: decrypt failed");
             NostrAuthError::InvalidNcryptsec(e.to_string())
         }
     })
@@ -94,6 +106,7 @@ impl RawKeySession {
 
     pub(crate) fn from_secret_key(secret_key: SecretKey) -> Self {
         let keys = Keys::new(secret_key);
+        debug!(pubkey = %keys.public_key(), "raw key: session created");
         Self {
             public_key: keys.public_key(),
             keys,
@@ -125,6 +138,7 @@ impl RawKeySession {
         } else if let Ok(sk) = SecretKey::from_hex(input) {
             sk
         } else {
+            debug!("raw key: the pasted value is not a secret key");
             return Err(NostrAuthError::InvalidSecretKey(
                 "Expected nsec1... (bech32) or 64-char hex private key".into(),
             ));

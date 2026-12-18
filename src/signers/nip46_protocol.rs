@@ -378,6 +378,23 @@ pub(super) enum RpcFailure {
 }
 
 impl RpcFailure {
+    /// A variant name only, without the text that `Relay`, `Signer` and `Socket` carry.
+    #[cfg(feature = "tracing")]
+    pub(super) const fn kind(&self) -> &'static str {
+        match self {
+            Self::Timeout { .. } => "timeout",
+            Self::AuthRequired => "auth_required",
+            Self::Socket(_) => "socket",
+            Self::SocketLost { .. } => "socket_lost",
+            Self::Relay { .. } => "relay",
+            Self::Signer(_) => "signer",
+            Self::Malformed(_) => "malformed",
+            Self::Build => "build",
+            Self::TooLarge => "too_large",
+            Self::SessionClosed => "session_closed",
+        }
+    }
+
     /// Whether the next relay may be tried. Once a verified signer has answered, another relay
     /// only repeats the question, and a relay must not be able to restart an auth wait.
     pub(super) const fn advances_to_next_relay(&self) -> bool {
@@ -529,9 +546,11 @@ pub(super) fn public_key_result(result: ResponseResult) -> Result<PublicKey, Rpc
 
 /// The signed event, shape-checked only.
 pub(super) fn signed_event_result(result: ResponseResult) -> Result<String, RpcFailure> {
-    match result {
-        ResponseResult::SignEvent(event) => Ok(event.as_json()),
-        _ => Err(RpcFailure::Malformed(UNEXPECTED_RESULT)),
+    if let ResponseResult::SignEvent(event) = result {
+        Ok(event.as_json())
+    } else {
+        debug!("nip46: the sign_event result has the wrong shape");
+        Err(RpcFailure::Malformed(UNEXPECTED_RESULT))
     }
 }
 
@@ -541,7 +560,10 @@ pub(super) fn nip44_result(result: ResponseResult) -> Result<String, RpcFailure>
             Ok(ciphertext)
         }
         ResponseResult::Nip44Decrypt { plaintext } => Ok(plaintext),
-        _ => Err(RpcFailure::Malformed(UNEXPECTED_RESULT)),
+        _ => {
+            debug!("nip46: the nip44 result has the wrong shape");
+            Err(RpcFailure::Malformed(UNEXPECTED_RESULT))
+        }
     }
 }
 
@@ -761,10 +783,13 @@ impl<W> Inflight<W> {
 
     /// A dropped frame yields no effects and the request stays pending.
     pub(super) fn on_frame(&mut self, data: &str, peer: &Peer) -> Vec<Effect<W>> {
+        trace!(len = data.len(), "nip46: relay frame received");
         if data.len() > MAX_FRAME_CHARS {
+            debug!(len = data.len(), "nip46: dropped an oversize frame");
             return Vec::new();
         }
         let Ok(message) = RelayMessage::from_json(data) else {
+            trace!("nip46: dropped an unparsable frame");
             return Vec::new();
         };
         match message {
@@ -781,15 +806,20 @@ impl<W> Inflight<W> {
                 subscription_id,
                 message,
             } if subscription_id.as_str() == SUBSCRIPTION_ID => {
+                debug!("nip46: relay closed the subscription");
                 let mut effects = self.fail_all(&message);
                 effects.push(Effect::CloseSocket);
                 effects
             }
             RelayMessage::Auth { .. } => {
+                debug!("nip46: relay asked for NIP-42 authentication");
                 self.auth_requested = true;
                 Vec::new()
             }
-            _ => Vec::new(),
+            _ => {
+                trace!("nip46: ignored a relay frame");
+                Vec::new()
+            }
         }
     }
 
@@ -797,9 +827,11 @@ impl<W> Inflight<W> {
     /// or result can come from one.
     fn on_event(&mut self, event: &Event, peer: &Peer) -> Vec<Effect<W>> {
         if event.kind != Kind::NostrConnect {
+            trace!("nip46: dropped an event of another kind");
             return Vec::new();
         }
         if event.pubkey != peer.remote {
+            debug!("nip46: dropped an event from another key");
             return Vec::new();
         }
         if !event
@@ -807,9 +839,11 @@ impl<W> Inflight<W> {
             .public_keys()
             .any(|key| key == peer.client.public_key())
         {
+            debug!("nip46: dropped an event not addressed to this client");
             return Vec::new();
         }
         if event.verify().is_err() {
+            debug!("nip46: dropped an event that fails verification");
             return Vec::new();
         }
         let Ok(plaintext) = nip44::decrypt(
@@ -817,18 +851,26 @@ impl<W> Inflight<W> {
             &peer.remote,
             event.content.as_str(),
         ) else {
+            debug!("nip46: dropped an event that does not decrypt");
             return Vec::new();
         };
         // NIP-44 keys are symmetric, so a reflected request decrypts: only its shape rejects it.
         match NostrConnectMessage::from_json(&plaintext) {
-            Ok(NostrConnectMessage::Request { .. }) => Vec::new(),
+            Ok(NostrConnectMessage::Request { .. }) => {
+                debug!("nip46: dropped a reflected request");
+                Vec::new()
+            }
             Ok(NostrConnectMessage::Response { id, result, error }) => {
                 self.on_response(&id, result, error)
             }
             // A non-string `result` fails the whole parse. A known id still gets a prompt error.
             Err(_) => serde_json::from_str::<ResponseId>(&plaintext).map_or_else(
-                |_| Vec::new(),
+                |_| {
+                    debug!("nip46: dropped an unreadable response");
+                    Vec::new()
+                },
                 |ResponseId { id }| {
+                    debug!("nip46: response has an unreadable result");
                     self.settle(&id, Err(RpcFailure::Malformed(MALFORMED_RESPONSE)))
                 },
             ),
@@ -842,21 +884,26 @@ impl<W> Inflight<W> {
         error: Option<String>,
     ) -> Vec<Effect<W>> {
         let Some(entry) = self.entries.get_mut(id) else {
+            trace!("nip46: response for an unknown or settled request");
             return Vec::new();
         };
         let method = entry.method;
+        trace!(method = %method, "nip46: response received");
         let error = error.filter(|text| !text.is_empty());
         if let (Some("auth_url"), Some(url)) = (result.as_deref(), error.as_deref()) {
             let Some(url) = parse_auth_url(url) else {
+                debug!(method = %method, "nip46: refused the signer's approval link");
                 return self.settle(id, Err(RpcFailure::Malformed(REFUSED_AUTH_URL)));
             };
             entry.auth_seen = true;
+            debug!(method = %method, "nip46: signer asked for approval");
             return vec![Effect::Prompt {
                 request_id: id.to_owned(),
                 url,
             }];
         }
         if let Some(text) = error {
+            debug!(method = %method, "nip46: signer refused the request");
             return self.settle(id, Err(RpcFailure::Signer(sanitize_remote_text(&text))));
         }
         let outcome = result.map_or(Err(RpcFailure::Malformed(MISSING_RESULT)), |result| {
@@ -872,8 +919,10 @@ impl<W> Inflight<W> {
             .find(|(_, entry)| entry.event_id == event_id)
             .map(|(id, _)| id.clone())
         else {
+            trace!("nip46: relay rejected an event of no pending request");
             return Vec::new();
         };
+        debug!("nip46: relay rejected a request");
         let signer_answered = self.entries.get(&id).is_some_and(|entry| entry.auth_seen);
         self.settle(
             &id,
@@ -922,6 +971,12 @@ impl<W> Inflight<W> {
     }
 
     fn fail_all_with(&mut self, failure: impl Fn(bool) -> RpcFailure) -> Vec<Effect<W>> {
+        if !self.entries.is_empty() {
+            debug!(
+                pending = self.entries.len(),
+                "nip46: failing in-flight requests"
+            );
+        }
         self.entries
             .drain()
             .map(|(_, entry)| Effect::Settle {
