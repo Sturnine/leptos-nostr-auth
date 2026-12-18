@@ -131,10 +131,56 @@
             doInstallCargoArtifacts = false;
           };
 
-          nativeArtifacts = craneLib.buildDepsOnly nativeArgs;
-          ssrArtifacts = craneLib.buildDepsOnly ssrArgs;
-          hydrateArtifacts = craneLib.buildDepsOnly hydrateArgs;
-          csrArtifacts = craneLib.buildDepsOnly csrArgs;
+          # The lock is rewritten as text because `--locked` rejects a re-serialised lockfile.
+          # Workspace-local packages are pinned to 0.0.0 so a release does not rebuild dependencies.
+          unversionedLock =
+            packages: lock:
+            let
+              text = builtins.readFile lock;
+              versionOf =
+                name:
+                (lib.findFirst (p: p.name == name && !(p ? source)) null (builtins.fromTOML text).package).version;
+              entry = name: version: "name = \"${name}\"\nversion = \"${version}\"";
+            in
+            builtins.toFile "Cargo.lock" (
+              builtins.replaceStrings (map (n: entry n (versionOf n)) packages) (map (
+                n: entry n "0.0.0"
+              ) packages) text
+            );
+          depsArgs =
+            packages: args:
+            removeAttrs args [ "src" ]
+            // {
+              cargoLock = unversionedLock packages (args.cargoLock or ./Cargo.lock);
+              cargoVendorDir = craneLib.vendorCargoDeps args;
+              dummySrc = craneLib.mkDummySrc {
+                src = lib.fileset.toSource {
+                  root = ./.;
+                  fileset = lib.fileset.difference (craneLib.fileset.commonCargoSources ./.) (
+                    lib.fileset.fileFilter (file: file.name == "Cargo.lock") ./.
+                  );
+                };
+                cleanCargoTomlFilter =
+                  path:
+                  path != [
+                    "package"
+                    "version"
+                  ]
+                  && craneLib.filters.cargoTomlDefault path;
+              };
+            };
+          rootDepsArgs =
+            args:
+            depsArgs [ "leptos-nostr-auth" ] args
+            // {
+              pname = "leptos-nostr-auth";
+              version = "0.0.0";
+            };
+
+          nativeArtifacts = craneLib.buildDepsOnly (rootDepsArgs nativeArgs);
+          ssrArtifacts = craneLib.buildDepsOnly (rootDepsArgs ssrArgs);
+          hydrateArtifacts = craneLib.buildDepsOnly (rootDepsArgs hydrateArgs);
+          csrArtifacts = craneLib.buildDepsOnly (rootDepsArgs csrArgs);
 
           clippy =
             args: cargoArtifacts: targets:
@@ -161,7 +207,13 @@
                 doCheck = false;
               };
             in
-            craneLib.cargoBuild (args // leaf // { cargoArtifacts = craneLib.buildDepsOnly args; });
+            craneLib.cargoBuild (
+              args
+              // leaf
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly (depsArgs [ "leptos-nostr-auth" dir ] args);
+              }
+            );
 
           auditExample =
             dir:
@@ -189,8 +241,8 @@
           msrvCsrArgs = commonArgs // {
             cargoExtraArgs = "--locked --target wasm32-unknown-unknown --features csr --lib";
           };
-          msrvSsrArtifacts = msrvCraneLib.buildDepsOnly msrvSsrArgs;
-          msrvCsrArtifacts = msrvCraneLib.buildDepsOnly msrvCsrArgs;
+          msrvSsrArtifacts = msrvCraneLib.buildDepsOnly (rootDepsArgs msrvSsrArgs);
+          msrvCsrArtifacts = msrvCraneLib.buildDepsOnly (rootDepsArgs msrvCsrArgs);
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
@@ -251,7 +303,11 @@
 
             # The depth overflow appears only at codegen; check and clippy miss it.
             build-csr-tachys-ssr = craneLib.cargoBuild (
-              csrTachysSsrArgs // leaf // { cargoArtifacts = craneLib.buildDepsOnly csrTachysSsrArgs; }
+              csrTachysSsrArgs
+              // leaf
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly (rootDepsArgs csrTachysSsrArgs);
+              }
             );
 
             example-basic-csr = mkExample "basic-csr" "--locked --target wasm32-unknown-unknown";
