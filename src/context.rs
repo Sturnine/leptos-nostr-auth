@@ -47,10 +47,11 @@ pub struct NostrAuthContext {
     ///
     /// False on the first hydrated render, because server HTML cannot know storage, and false at
     /// load for a stored passkey or ncryptsec, which restore only from the login click or with
-    /// their password. It can stay true for
-    /// minutes while a bunker relay is down, and an extension restore gives up after 30 s with
-    /// `ExtensionTimeout`. Do not hide the login button behind it. A login, a logout or a logout in
-    /// another tab ends it at once.
+    /// their password. A bunker restore asks every relay at once: opening takes up to
+    /// `bunker_timeout_secs`, then the signer gets as long again to answer, or minutes while it
+    /// asks for approval. An extension restore gives up after 30 s with `ExtensionTimeout`. Do not
+    /// hide the login button behind it. A login, a logout or a logout in another tab ends it at
+    /// once.
     pub is_restoring: Signal<bool>,
     /// `true` when localStorage holds a decodable session, restored or not, whether or not
     /// `persist_session` is on. Use it with `is_authenticated` to offer a "forget saved session"

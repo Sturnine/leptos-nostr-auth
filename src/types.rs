@@ -471,8 +471,10 @@ pub struct NostrAuthConfig {
     ///
     /// This is not a limit on a whole call. With `n` relays, at most 5, and this value as `T`, the
     /// most a call can take is `(n+1)T` for a call that reconnects or waits on another call's
-    /// reconnect, `(2n+1)T` for login and `2nT` for restore. Approval links add up to 300 s to a
-    /// call or a restore, and up to 600 s to a login.
+    /// reconnect, and `(2n+1)T` for login. Approval links add up to 300 s to a call, and up to
+    /// 600 s to a login. A restore asks every relay at once: opening takes at most `T`, and the
+    /// signer's answer at most `T` more once every relay has opened or failed, so `2T`, plus up
+    /// to 300 s for an approval link.
     pub bunker_timeout_secs: u32,
     /// WebAuthn relying party ID (default: this page's hostname, or `localhost` if it has none), with no `https://` prefix.
     ///

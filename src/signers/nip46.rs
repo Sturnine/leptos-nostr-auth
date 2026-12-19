@@ -5,8 +5,9 @@ use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
 /// An established NIP-46 remote signing session.
 ///
-/// One WebSocket carries the handshake and every later request. Every relay in the URI is kept;
-/// connection tries them in order until one works, and the one that worked moves to the front of
+/// One WebSocket carries the handshake and every later request. Every relay in the URI is kept.
+/// Pairing and a later reconnect try them in order until one works. Restoring a saved session asks
+/// them all at once and the first answer wins. The relay that worked moves to the front of
 /// [`BunkerSession::bunker_uri`]. There is no failover while a socket stays open, because retrying
 /// a `sign_event` elsewhere risks signing twice.
 ///
@@ -270,7 +271,7 @@ mod imp {
     use leptos::prelude::{ArcRwSignal, Read, Update, WithUntracked};
     use nostr::event::{Kind, Tag, UnsignedEvent};
     use nostr::key::{Keys, PublicKey, SecretKey};
-    use nostr::nips::nip46::{NostrConnectRequest, ResponseResult};
+    use nostr::nips::nip46::{NostrConnectMethod, NostrConnectRequest, ResponseResult};
     use nostr::types::RelayUrl;
     use send_wrapper::SendWrapper;
     use std::rc::Rc;
@@ -403,6 +404,124 @@ mod imp {
         on_close: Closure<dyn FnMut(web_sys::Event)>,
     }
 
+    /// One relay of a restore racing several. Its first failure is final.
+    #[derive(Default)]
+    struct RaceRelay {
+        sent: bool,
+        failure: Option<RpcFailure>,
+        asked_auth: bool,
+        /// The signer's approval link came through this relay. `Inflight` tracks it per request,
+        /// but trying relays in order would have seen it only on the relay that carried it.
+        auth_url: bool,
+    }
+
+    /// Shared by the handlers of a restore racing several relays. It holds no socket handler:
+    /// the sockets own the closures that hold it.
+    struct RaceSignals {
+        /// In `BunkerSession::relays` order.
+        relays: RefCell<Vec<RaceRelay>>,
+        winner: Cell<Option<usize>>,
+        settled: Cell<bool>,
+    }
+
+    impl RaceSignals {
+        fn new(relays: usize) -> Self {
+            Self {
+                relays: RefCell::new(
+                    core::iter::repeat_with(RaceRelay::default)
+                        .take(relays)
+                        .collect(),
+                ),
+                winner: Cell::new(None),
+                settled: Cell::new(false),
+            }
+        }
+
+        const fn is_over(&self) -> bool {
+            self.settled.get() || self.winner.get().is_some()
+        }
+
+        fn relay_failed(
+            &self,
+            inflight: &RefCell<Inflight<RpcWaker>>,
+            index: usize,
+            failure: impl FnOnce(&RaceRelay) -> RpcFailure,
+        ) {
+            if self.is_over() {
+                return;
+            }
+            {
+                let mut relays = self.relays.borrow_mut();
+                let Some(relay) = relays.get_mut(index) else {
+                    return;
+                };
+                if relay.failure.is_some() {
+                    return;
+                }
+                relay.failure = Some(failure(relay));
+            }
+            if let Some(failure) = self.verdict() {
+                debug!("nip46: no relay left that could change the restore's outcome");
+                self.settled.set(true);
+                run_effects(inflight.borrow_mut().fail_pending(failure), None);
+            }
+        }
+
+        /// What trying the relays in order would have ended with, once that no longer depends on
+        /// a relay still pending. An answer from any relay wins before this.
+        fn verdict(&self) -> Option<RpcFailure> {
+            let mut relays = self.relays.borrow_mut();
+            let stop = relays.iter().position(|relay| {
+                relay
+                    .failure
+                    .as_ref()
+                    .is_none_or(|failure| !failure.advances_to_next_relay())
+            });
+            if stop
+                .and_then(|i| relays.get(i))
+                .is_some_and(|relay| relay.failure.is_none())
+            {
+                return None;
+            }
+            let mut log = AttemptLog::default();
+            for relay in relays.iter_mut() {
+                if let Some(stop) = log.record(relay.failure.take()?) {
+                    return Some(stop);
+                }
+            }
+            Some(log.finish())
+        }
+
+        /// Every pending relay fails as its own deadline would have failed it.
+        fn time_out(&self, deadline: RpcFailure) -> RpcFailure {
+            self.settled.set(true);
+            for relay in self
+                .relays
+                .borrow_mut()
+                .iter_mut()
+                .filter(|relay| relay.failure.is_none())
+            {
+                relay.failure = Some(
+                    if relay.auth_url && matches!(deadline, RpcFailure::AuthRequired) {
+                        RpcFailure::AuthRequired
+                    } else {
+                        RpcFailure::Timeout {
+                            signer_answered: relay.auth_url,
+                            relay_asked_auth: relay.asked_auth,
+                        }
+                    },
+                );
+            }
+            self.verdict().unwrap_or(deadline)
+        }
+    }
+
+    /// One racing socket's view of the race.
+    struct RaceSocket {
+        signals: Rc<RaceSignals>,
+        index: usize,
+    }
+
     pub(super) type ConnectLock = Rc<ReconnectGate<Waker<ReconnectOutcome>>>;
 
     /// A socket handler must not capture this: the socket would keep it alive through the closure
@@ -420,10 +539,10 @@ mod imp {
         proof_lock: ConnectLock,
         /// Set once by `close`, and never cleared.
         pub(super) closed: Cell<bool>,
-        /// The attempt `do_reconnect` is opening. It is not in `ws` and has no request entries,
-        /// so `close` reaches it only through this. A dropped future leaves a stale entry, and
-        /// closing that again is harmless.
-        opening: RefCell<Option<OpeningSocket>>,
+        /// The attempts being opened. They are not in `ws` and have no request entries, so
+        /// `close` reaches them only through this. `OpeningGuard` removes an entry when its
+        /// open ends or its future is dropped.
+        opening: RefCell<Vec<OpeningSocket>>,
     }
 
     struct OpeningSocket {
@@ -449,8 +568,8 @@ mod imp {
             if let Some(ws) = current {
                 self.retire_socket(&ws, false);
             }
-            let opening = self.opening.borrow_mut().take();
-            if let Some(OpeningSocket { ws, wake }) = opening {
+            let opening = core::mem::take(&mut *self.opening.borrow_mut());
+            for OpeningSocket { ws, wake } in opening {
                 close_socket(&ws);
                 let _ = wake.call0(&JsValue::UNDEFINED);
             }
@@ -498,6 +617,22 @@ mod imp {
         fn drop(&mut self) {
             self.inflight.borrow_mut().remove(&self.id);
             remove_prompt(&self.id);
+        }
+    }
+
+    /// Removes a socket from `Connection::opening` on every exit from `open_socket`, including a
+    /// dropped future.
+    struct OpeningGuard {
+        conn: Rc<Connection>,
+        ws: web_sys::WebSocket,
+    }
+
+    impl Drop for OpeningGuard {
+        fn drop(&mut self) {
+            self.conn
+                .opening
+                .borrow_mut()
+                .retain(|opening| opening.ws != self.ws);
         }
     }
 
@@ -554,7 +689,7 @@ mod imp {
                     );
                     show_prompt(request_id, url);
                 }
-                Effect::CloseSocket => {
+                Effect::CloseSocket | Effect::DropRelay { .. } => {
                     if let Some(ws) = ws {
                         debug!("nip46: closing the relay socket");
                         close_socket(ws);
@@ -843,6 +978,26 @@ mod imp {
                 relays: relays.clone(),
                 conn: SendWrapper::new(Rc::default()),
             };
+            if matches!(handshake, Handshake::Restore) {
+                let (public_key, relay, ws) = transport
+                    .restore_on_all()
+                    .await
+                    .map_err(RpcFailure::into_connect_error)?;
+                debug!(
+                    relay = super::auth_url_host(relay.as_str()),
+                    pubkey = %public_key,
+                    "nip46: restore finished"
+                );
+                *transport.conn.ws.borrow_mut() = Some(ws);
+                rotate_to_front(&mut relays, &relay);
+                let bunker_uri = persisted_uri(&remote, &relays)?;
+                return Ok(Self {
+                    public_key,
+                    bunker_uri,
+                    relays,
+                    ..transport
+                });
+            }
             let mut paired = false;
             let mut failures = AttemptLog::default();
             for relay in &transport.relays {
@@ -977,11 +1132,22 @@ mod imp {
             Err(last)
         }
 
+        async fn open_relay(&self, relay: &RelayUrl) -> Result<AttemptGuard, NostrAuthError> {
+            self.conn.inflight.borrow_mut().reset_socket();
+            self.open_socket(relay, |ws| self.install_handlers(ws))
+                .await
+        }
+
+        /// Opens and subscribes. `install` runs on the new socket before anything can arrive.
         #[expect(
             clippy::map_err_ignore,
             reason = "the error text quotes the relay URL, which can carry credentials"
         )]
-        async fn open_relay(&self, relay: &RelayUrl) -> Result<AttemptGuard, NostrAuthError> {
+        async fn open_socket(
+            &self,
+            relay: &RelayUrl,
+            install: impl FnOnce(&web_sys::WebSocket),
+        ) -> Result<AttemptGuard, NostrAuthError> {
             debug!(
                 relay = super::auth_url_host(relay.as_str()),
                 timeout_secs = self.timeout_secs,
@@ -996,8 +1162,7 @@ mod imp {
                 armed: true,
             };
             ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-            self.conn.inflight.borrow_mut().reset_socket();
-            self.install_handlers(&ws);
+            install(&ws);
 
             let (open_promise, open_resolve, open_reject) = make_rpc_promise();
             let open_wake = open_resolve.clone();
@@ -1010,10 +1175,14 @@ mod imp {
                     &JsValue::from_str("WebSocket error during connection"),
                 );
             });
-            *self.conn.opening.borrow_mut() = Some(OpeningSocket {
+            self.conn.opening.borrow_mut().push(OpeningSocket {
                 ws: ws.clone(),
                 wake: open_wake,
             });
+            let _opening = OpeningGuard {
+                conn: Rc::clone(&self.conn),
+                ws: ws.clone(),
+            };
             ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
             ws.set_onerror(Some(on_error_open.as_ref().unchecked_ref()));
 
@@ -1023,7 +1192,6 @@ mod imp {
                 JsFuture::from(race).await
             };
 
-            *self.conn.opening.borrow_mut() = None;
             ws.set_onopen(None);
             ws.set_onerror(None);
 
@@ -1042,13 +1210,18 @@ mod imp {
             Ok(attempt)
         }
 
-        fn install_handlers(&self, ws: &web_sys::WebSocket) {
+        /// `race` is set while restoring on every relay at once: the socket that carries the first
+        /// settling frame becomes the winner, and a refusal only drops its own relay.
+        fn on_message_closure(
+            &self,
+            race: Option<RaceSocket>,
+        ) -> Closure<dyn FnMut(web_sys::MessageEvent)> {
             let inflight = Rc::clone(&self.conn.inflight);
             let peer = Peer {
                 client: self.client_keys.clone(),
                 remote: self.remote_pubkey,
             };
-            let on_message = Closure::<dyn FnMut(_)>::new(move |e: web_sys::MessageEvent| {
+            Closure::<dyn FnMut(_)>::new(move |e: web_sys::MessageEvent| {
                 let raw = e.data();
                 let Some(text) = raw.dyn_ref::<js_sys::JsString>() else {
                     trace!("nip46: dropped a non-text frame");
@@ -1062,12 +1235,46 @@ mod imp {
                     trace!("nip46: dropped an unreadable frame");
                     return;
                 };
-                let effects = inflight.borrow_mut().on_frame(&data, &peer);
                 let target = e
                     .target()
                     .and_then(|t| t.dyn_into::<web_sys::WebSocket>().ok());
+                let Some(RaceSocket { signals, index }) = &race else {
+                    let effects = inflight.borrow_mut().on_frame(&data, &peer);
+                    run_effects(effects, target.as_ref());
+                    return;
+                };
+                let (effects, asked_auth, carried_url) =
+                    inflight.borrow_mut().on_race_frame(&data, &peer);
+                if let Some(relay) = signals.relays.borrow_mut().get_mut(*index) {
+                    relay.asked_auth |= asked_auth;
+                    relay.auth_url |= carried_url;
+                }
+                if !signals.is_over()
+                    && effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Settle { .. }))
+                {
+                    signals.winner.set(Some(*index));
+                }
+                let effects = effects
+                    .into_iter()
+                    .map(|effect| match effect {
+                        Effect::DropRelay { reason } => {
+                            signals.relay_failed(&inflight, *index, |relay| RpcFailure::Relay {
+                                reason,
+                                signer_answered: relay.auth_url,
+                            });
+                            Effect::CloseSocket
+                        }
+                        other => other,
+                    })
+                    .collect();
                 run_effects(effects, target.as_ref());
-            });
+            })
+        }
+
+        fn install_handlers(&self, ws: &web_sys::WebSocket) {
+            let on_message = self.on_message_closure(None);
             let inflight = Rc::clone(&self.conn.inflight);
             let on_close = Closure::<dyn FnMut(_)>::new(move |_: web_sys::Event| {
                 debug!("nip46: relay socket closed");
@@ -1080,6 +1287,158 @@ mod imp {
                 on_message,
                 on_close,
             });
+        }
+
+        /// A restore is one idempotent `get_public_key`, so the one signed request goes to every
+        /// relay at once and the first answer wins. It keeps one request id, so a duplicate answer
+        /// is ignored, and a dead or refusing relay delays nobody. A failure ends the restore only
+        /// as trying the relays in order would have, so it waits on earlier relays still pending.
+        /// The winning socket is returned open; the others close.
+        ///
+        /// Opening takes up to `timeout_secs`, and the answer timer starts once every relay has
+        /// opened or failed, so each relay gets `timeout_secs` from its own send. An answer
+        /// arriving earlier wins at once. The wait is at most twice `timeout_secs`, plus any
+        /// approval wait.
+        async fn restore_on_all(
+            &self,
+        ) -> Result<(PublicKey, RelayUrl, web_sys::WebSocket), RpcFailure> {
+            let request = NostrConnectRequest::GetPublicKey;
+            let id = generate_request_id();
+            let message = request_message(id.clone(), &request, &self.perms);
+            let event = request_event(
+                &self.client_keys,
+                self.remote_pubkey,
+                &message,
+                now_timestamp(),
+            )?;
+            let frame = event_frame(&event);
+
+            let (woken, slot, waker): (_, _, RpcWaker) = wake_pair();
+            {
+                let mut inflight = self.conn.inflight.borrow_mut();
+                inflight.reset_socket();
+                inflight.insert(id.clone(), request.method(), event.id, waker);
+            }
+            let _guard = RequestGuard::new(Rc::clone(&self.conn.inflight), id.clone());
+
+            let signals = Rc::new(RaceSignals::new(self.relays.len()));
+            let sockets = RefCell::new(Vec::new());
+            let handlers = RefCell::new(Vec::new());
+            let opens = Box::pin(futures::future::join_all(
+                self.relays.iter().enumerate().map(|(index, relay)| {
+                    self.race_relay(index, relay, &frame, &signals, &sockets, &handlers)
+                }),
+            ));
+            let early = Box::pin(async {
+                let _ = JsFuture::from(woken.clone()).await;
+            });
+            let _ = futures::future::select(early, opens).await;
+            let outcome = self
+                .await_outcome(request.method(), &id, &woken, &slot)
+                .await;
+            match outcome.and_then(public_key_result) {
+                Ok(public_key) => {
+                    let won = signals.winner.get().and_then(|index| {
+                        let (_, attempt) = sockets
+                            .into_inner()
+                            .into_iter()
+                            .find(|(sent_on, _)| *sent_on == index)?;
+                        let asked_auth = signals
+                            .relays
+                            .borrow()
+                            .get(index)
+                            .is_some_and(|relay| relay.asked_auth);
+                        Some((self.relays.get(index)?.clone(), attempt, asked_auth))
+                    });
+                    let Some((relay, attempt, asked_auth)) = won else {
+                        return Err(RpcFailure::Socket(NostrAuthError::BunkerConnectionFailed(
+                            "no relay answered".into(),
+                        )));
+                    };
+                    let ws = attempt.disarm();
+                    self.conn
+                        .inflight
+                        .borrow_mut()
+                        .set_auth_requested(asked_auth);
+                    self.install_handlers(&ws);
+                    Ok((public_key, relay, ws))
+                }
+                Err(failure) if signals.is_over() => Err(failure),
+                Err(deadline @ (RpcFailure::Timeout { .. } | RpcFailure::AuthRequired)) => {
+                    Err(signals.time_out(deadline))
+                }
+                Err(failure) => Err(failure),
+            }
+        }
+
+        async fn race_relay(
+            &self,
+            index: usize,
+            relay: &RelayUrl,
+            frame: &str,
+            signals: &Rc<RaceSignals>,
+            sockets: &RefCell<Vec<(usize, AttemptGuard)>>,
+            handlers: &RefCell<Vec<SocketHandlers>>,
+        ) {
+            let inflight = &self.conn.inflight;
+            let opened = self
+                .open_socket(relay, |ws| {
+                    let on_message = self.on_message_closure(Some(RaceSocket {
+                        signals: Rc::clone(signals),
+                        index,
+                    }));
+                    let inflight = Rc::clone(inflight);
+                    let signals = Rc::clone(signals);
+                    let on_close = Closure::<dyn FnMut(_)>::new(move |_: web_sys::Event| {
+                        debug!("nip46: relay socket closed");
+                        // Before the send, the open's own error is this relay's failure.
+                        if signals
+                            .relays
+                            .borrow()
+                            .get(index)
+                            .is_some_and(|relay| relay.sent)
+                        {
+                            signals.relay_failed(&inflight, index, |relay| {
+                                RpcFailure::SocketLost {
+                                    signer_answered: relay.auth_url,
+                                    replaced: false,
+                                }
+                            });
+                        }
+                    });
+                    ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+                    ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+                    handlers.borrow_mut().push(SocketHandlers {
+                        on_message,
+                        on_close,
+                    });
+                })
+                .await;
+            let failure = match opened {
+                Ok(attempt) => match attempt.ws.send_with_str(frame) {
+                    Ok(()) => {
+                        debug!(
+                            relay = super::auth_url_host(relay.as_str()),
+                            "nip46: restore request sent"
+                        );
+                        if let Some(state) = signals.relays.borrow_mut().get_mut(index) {
+                            state.sent = true;
+                        }
+                        sockets.borrow_mut().push((index, attempt));
+                        return;
+                    }
+                    Err(e) => {
+                        debug!("nip46: the socket refused the frame");
+                        NostrAuthError::BunkerConnectionFailed(js_err_msg(&e))
+                    }
+                },
+                Err(e) => e,
+            };
+            debug!(
+                relay = super::auth_url_host(relay.as_str()),
+                "nip46: restore failed on a relay"
+            );
+            signals.relay_failed(inflight, index, |_| RpcFailure::Socket(failure));
         }
 
         async fn send_rpc(&self, request: &NostrConnectRequest) -> Outcome {
@@ -1110,8 +1469,6 @@ mod imp {
                 )));
             }
             let id = generate_request_id();
-            #[cfg(feature = "tracing")]
-            let started = js_sys::Date::now();
             let message = request_message(id.clone(), request, &self.perms);
             let event = request_event(
                 &self.client_keys,
@@ -1142,14 +1499,31 @@ mod imp {
                 RpcFailure::Socket(NostrAuthError::BunkerConnectionFailed(js_err_msg(&e)))
             })?;
 
+            self.await_outcome(request.method(), &id, &woken, &slot)
+                .await
+        }
+
+        async fn await_outcome(
+            &self,
+            #[cfg_attr(
+                not(feature = "tracing"),
+                expect(unused_variables, reason = "only the log lines read it")
+            )]
+            method: NostrConnectMethod,
+            id: &str,
+            woken: &Promise,
+            slot: &RefCell<Option<Outcome>>,
+        ) -> Outcome {
+            #[cfg(feature = "tracing")]
+            let started = js_sys::Date::now();
             let mut wait_secs = self.timeout_secs;
             loop {
                 let timer = RpcTimer::start(wait_secs);
-                let race = Promise::race(&Array::of2(&woken, timer.fired()));
+                let race = Promise::race(&Array::of2(woken, timer.fired()));
                 let _ = JsFuture::from(race).await;
                 if let Some(outcome) = slot.borrow_mut().take() {
                     debug!(
-                        method = %request.method(),
+                        method = %method,
                         elapsed_ms = js_sys::Date::now() - started,
                         ok = outcome.is_ok(),
                         failure = outcome.as_ref().err().map(RpcFailure::kind),
@@ -1160,12 +1534,12 @@ mod imp {
                 let mut inflight = self.conn.inflight.borrow_mut();
                 let action = PROMPTS.with(|prompts| {
                     prompts
-                        .with_untracked(|list| inflight.on_deadline(&id, presenter_mounted(), list))
+                        .with_untracked(|list| inflight.on_deadline(id, presenter_mounted(), list))
                 });
                 match action {
                     DeadlineAction::Extend => {
                         debug!(
-                            method = %request.method(),
+                            method = %method,
                             extra_secs = AUTH_URL_TIMEOUT_SECS,
                             "nip46: waiting for the user to approve"
                         );
@@ -1173,7 +1547,7 @@ mod imp {
                     }
                     DeadlineAction::Timeout { signer_answered } => {
                         debug!(
-                            method = %request.method(),
+                            method = %method,
                             elapsed_ms = js_sys::Date::now() - started,
                             signer_answered,
                             "nip46: request timed out"
@@ -1182,7 +1556,7 @@ mod imp {
                     }
                     DeadlineAction::AuthRequired => {
                         debug!(
-                            method = %request.method(),
+                            method = %method,
                             "nip46: approval needed and no modal is mounted"
                         );
                         return Err(RpcFailure::AuthRequired);
@@ -1207,10 +1581,15 @@ mod imp {
     }
 
     #[cfg(all(test, target_arch = "wasm32"))]
-    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        reason = "tests assert by unwrapping and indexing"
+    )]
     mod ws_tests {
         use super::*;
         use crate::signers::test_ws;
+        use nostr::event::FinalizeEvent as _;
         use wasm_bindgen_test::wasm_bindgen_test;
 
         fn session_on(relays: &[&str]) -> BunkerSession {
@@ -1310,6 +1689,435 @@ mod imp {
                 "{err:?}"
             );
             assert!(test_ws::take_sent(&ws).is_empty(), "a frame was sent");
+        }
+
+        fn answer_frame(remote: &Keys, client: &Keys, request_frame: &str) -> String {
+            signer_frame(
+                remote,
+                client,
+                request_frame,
+                |id| serde_json::json!({"id": id, "result": remote.public_key().to_hex()}),
+            )
+        }
+
+        fn signer_frame(
+            remote: &Keys,
+            client: &Keys,
+            request_frame: &str,
+            body: impl FnOnce(&str) -> serde_json::Value,
+        ) -> String {
+            let Ok(nostr::message::ClientMessage::Event(request)) =
+                nostr::message::ClientMessage::from_json(request_frame)
+            else {
+                unreachable!();
+            };
+            let plain = nostr::nips::nip44::decrypt(
+                remote.secret_key(),
+                &request.pubkey,
+                request.content.as_str(),
+            )
+            .unwrap();
+            let nostr::nips::nip46::NostrConnectMessage::Request { id, .. } =
+                nostr::nips::nip46::NostrConnectMessage::from_json(plain).unwrap()
+            else {
+                unreachable!();
+            };
+            let answer = body(&id);
+            let content = nostr::nips::nip44::encrypt(
+                remote.secret_key(),
+                &client.public_key(),
+                answer.to_string(),
+                nostr::nips::nip44::Version::V2,
+            )
+            .unwrap();
+            let response = nostr::event::UnsignedEvent::new(
+                remote.public_key(),
+                now_timestamp(),
+                nostr::event::Kind::NostrConnect,
+                [nostr::event::Tag::public_key(client.public_key())],
+                content,
+            )
+            .finalize(remote)
+            .unwrap();
+            nostr::message::RelayMessage::event(
+                nostr::message::SubscriptionId::new("nip46-persistent"),
+                response,
+            )
+            .as_json()
+        }
+
+        fn restore_uri(remote: &Keys, relays: &[&str]) -> String {
+            let query = relays
+                .iter()
+                .map(|r| format!("relay=wss%3A%2F%2F{r}.example"))
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("bunker://{}?{query}", remote.public_key().to_hex())
+        }
+
+        fn socket_state(index: u32) -> f64 {
+            js_sys::Reflect::get(&test_ws::sockets().get(index), &"readyState".into())
+                .unwrap()
+                .as_f64()
+                .unwrap()
+        }
+
+        /// Polls `restore` until `want` request frames went out, returning `(socket, frame)` pairs.
+        async fn sent_requests(
+            restore: &mut core::pin::Pin<
+                Box<impl core::future::Future<Output = Result<BunkerSession, NostrAuthError>>>,
+            >,
+            want: usize,
+        ) -> Vec<(u32, String)> {
+            use futures::future::{Either, select};
+            let mut frames = Vec::new();
+            while frames.len() < want {
+                let Either::Right(_) = select(&mut *restore, Box::pin(test_ws::tick(1))).await
+                else {
+                    unreachable!("restore settled with no signer answering");
+                };
+                for (i, ws) in (0u32..).zip(test_ws::sockets().iter()) {
+                    frames.extend(
+                        test_ws::take_sent(&ws)
+                            .into_iter()
+                            .filter(|f| f.starts_with("[\"EVENT\""))
+                            .map(|f| (i, f)),
+                    );
+                }
+            }
+            frames
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_asks_every_relay_with_one_request_and_a_dead_relay_delays_nobody() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["hang", "ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let [(_, first), (winner, second)] = frames.as_slice() else {
+                unreachable!("one request per live relay");
+            };
+            assert_eq!(first, second, "every relay gets the same request");
+            test_ws::deliver(
+                &test_ws::sockets().get(*winner),
+                &answer_frame(&remote, &client, first),
+            );
+            let session = restore.await.unwrap();
+            assert_eq!(session.public_key, remote.public_key());
+            assert!(session.relays[0].as_str().contains("ok2"), "winner first");
+            for i in 0..3 {
+                let expected = if i == *winner { 1.0 } else { 3.0 };
+                let state = socket_state(i);
+                assert!(
+                    (state - expected).abs() < f64::EPSILON,
+                    "socket {i}: {state}"
+                );
+            }
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_survives_a_relay_that_errors_and_moves_the_winner_first() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["fail", "ok"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 1).await;
+            let [(winner, request)] = frames.as_slice() else {
+                unreachable!("one live relay");
+            };
+            test_ws::deliver(
+                &test_ws::sockets().get(*winner),
+                &answer_frame(&remote, &client, request),
+            );
+            let session = restore.await.unwrap();
+            assert!(session.relays[0].as_str().contains("ok.example"));
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_losing_relays_late_answer_is_ignored() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let [(first, request), (second, _)] = frames.as_slice() else {
+                unreachable!("one request per relay");
+            };
+            let answer = answer_frame(&remote, &client, request);
+            test_ws::deliver(&test_ws::sockets().get(*second), &answer);
+            test_ws::deliver(&test_ws::sockets().get(*first), &answer);
+            let session = restore.await.unwrap();
+            assert!(
+                session.relays[0].as_str().contains("ok2"),
+                "first answer wins"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_relay_refusing_the_subscription_does_not_end_the_restore() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let [(refuser, request), (answerer, _)] = frames.as_slice() else {
+                unreachable!("one request per relay");
+            };
+            let closed = nostr::message::RelayMessage::closed(
+                nostr::message::SubscriptionId::new("nip46-persistent"),
+                "auth-required: sign in",
+            )
+            .as_json();
+            test_ws::deliver(&test_ws::sockets().get(*refuser), &closed);
+            test_ws::deliver(
+                &test_ws::sockets().get(*answerer),
+                &answer_frame(&remote, &client, request),
+            );
+            let session = restore.await.unwrap();
+            assert!(session.relays[0].as_str().contains("ok2"), "answerer first");
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_reports_the_relay_refusal_when_every_relay_refuses() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let closed = nostr::message::RelayMessage::closed(
+                nostr::message::SubscriptionId::new("nip46-persistent"),
+                "auth-required: sign in",
+            )
+            .as_json();
+            for (socket, _) in &frames {
+                test_ws::deliver(&test_ws::sockets().get(*socket), &closed);
+            }
+            let err = restore.await.err().unwrap();
+            assert!(
+                matches!(err, NostrAuthError::BunkerConnectionFailed(_)),
+                "{err:?}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_reports_a_plain_refusal_when_every_relay_refuses() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let closed = nostr::message::RelayMessage::closed(
+                nostr::message::SubscriptionId::new("nip46-persistent"),
+                "blocked: no",
+            )
+            .as_json();
+            for (socket, _) in &frames {
+                test_ws::deliver(&test_ws::sockets().get(*socket), &closed);
+            }
+            let err = restore.await.err().unwrap();
+            assert!(
+                matches!(&err, NostrAuthError::BunkerRelayRefused { reason } if reason.contains("blocked: no")),
+                "{err:?}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_times_out_when_the_last_relay_never_asked_for_auth() {
+            test_ws::install();
+            let client = Keys::generate();
+            let uri = restore_uri(&Keys::generate(), &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 1, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let (first, _) = frames[0];
+            test_ws::deliver(
+                &test_ws::sockets().get(first),
+                &nostr::message::RelayMessage::auth("c").as_json(),
+            );
+            let err = restore.await.err().unwrap();
+            assert!(matches!(err, NostrAuthError::BunkerTimeout), "{err:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_times_out_when_every_relay_opens_and_none_answers() {
+            test_ws::install();
+            let client = Keys::generate();
+            let uri = restore_uri(&Keys::generate(), &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let err = BunkerSession::reconnect(&uri, 1, &secret_hex)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, NostrAuthError::BunkerTimeout), "{err:?}");
+        }
+
+        #[wasm_bindgen_test]
+        async fn restore_fails_when_every_relay_fails() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["fail", "fail2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let err = BunkerSession::reconnect(&uri, 30, &secret_hex)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, NostrAuthError::BunkerConnectionFailed(_)),
+                "{err:?}"
+            );
+        }
+
+        fn approval_frame(remote: &Keys, client: &Keys, request_frame: &str) -> String {
+            signer_frame(
+                remote,
+                client,
+                request_frame,
+                |id| serde_json::json!({"id": id, "result": "auth_url", "error": "https://signer.example/approve"}),
+            )
+        }
+
+        fn closed_frame(reason: &str) -> String {
+            nostr::message::RelayMessage::closed(
+                nostr::message::SubscriptionId::new("nip46-persistent"),
+                reason,
+            )
+            .as_json()
+        }
+
+        async fn assert_pending(
+            restore: &mut core::pin::Pin<
+                Box<impl core::future::Future<Output = Result<BunkerSession, NostrAuthError>>>,
+            >,
+        ) {
+            use futures::future::{Either, select};
+            let Either::Right(_) = select(&mut *restore, Box::pin(test_ws::tick(20))).await else {
+                unreachable!("restore settled early");
+            };
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_losing_relay_dropping_after_another_relays_approval_link_keeps_the_restore() {
+            for closed in [false, true] {
+                test_ws::install();
+                let remote = Keys::generate();
+                let client = Keys::generate();
+                let uri = restore_uri(&remote, &["ok", "ok2"]);
+                let secret_hex = client.secret_key().to_secret_hex();
+                let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+                let frames = sent_requests(&mut restore, 2).await;
+                let request = &frames[0].1;
+                let sockets = test_ws::sockets();
+                test_ws::deliver(&sockets.get(1), &approval_frame(&remote, &client, request));
+                if closed {
+                    test_ws::deliver(&sockets.get(0), &closed_frame("blocked: no"));
+                } else {
+                    test_ws::remote_close(&sockets.get(0));
+                }
+                assert_pending(&mut restore).await;
+                test_ws::deliver(&sockets.get(1), &answer_frame(&remote, &client, request));
+                let session = restore.await.unwrap();
+                assert!(session.relays[0].as_str().contains("ok2"));
+            }
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_silent_relay_before_a_failing_one_reports_the_failure_like_trying_in_order() {
+            test_ws::install();
+            let client = Keys::generate();
+            let uri = restore_uri(&Keys::generate(), &["ok", "fail"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let err = BunkerSession::reconnect(&uri, 1, &secret_hex)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&err, NostrAuthError::BunkerConnectionFailed(text) if !text.contains("NIP-42")),
+                "{err:?}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn the_last_relays_refusal_is_reported_in_either_arrival_order() {
+            for order in [[0, 1], [1, 0]] {
+                test_ws::install();
+                let client = Keys::generate();
+                let uri = restore_uri(&Keys::generate(), &["ok", "ok2"]);
+                let secret_hex = client.secret_key().to_secret_hex();
+                let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+                sent_requests(&mut restore, 2).await;
+                let reasons = ["auth-required: sign in", "blocked: no"];
+                for i in order {
+                    test_ws::deliver(
+                        &test_ws::sockets().get(i),
+                        &closed_frame(reasons[i as usize]),
+                    );
+                }
+                let err = restore.await.err().unwrap();
+                assert!(
+                    matches!(&err, NostrAuthError::BunkerRelayRefused { reason } if reason.contains("blocked: no")),
+                    "{order:?}: {err:?}"
+                );
+            }
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_later_relays_fatal_failure_waits_for_an_earlier_relay_that_answers() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 2).await;
+            let request = &frames[0].1;
+            let sockets = test_ws::sockets();
+            test_ws::deliver(&sockets.get(1), &approval_frame(&remote, &client, request));
+            test_ws::deliver(&sockets.get(1), &closed_frame("blocked: no"));
+            assert_pending(&mut restore).await;
+            test_ws::deliver(&sockets.get(0), &answer_frame(&remote, &client, request));
+            let session = restore.await.unwrap();
+            assert!(session.relays[0].as_str().contains("ok.example"));
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_later_relays_fatal_failure_settles_once_the_earlier_relays_fail() {
+            test_ws::install();
+            let remote = Keys::generate();
+            let client = Keys::generate();
+            let uri = restore_uri(&remote, &["ok", "ok2", "ok3"]);
+            let secret_hex = client.secret_key().to_secret_hex();
+            let mut restore = Box::pin(BunkerSession::reconnect(&uri, 30, &secret_hex));
+            let frames = sent_requests(&mut restore, 3).await;
+            let request = &frames[0].1;
+            let sockets = test_ws::sockets();
+            test_ws::deliver(&sockets.get(1), &approval_frame(&remote, &client, request));
+            test_ws::deliver(&sockets.get(1), &closed_frame("blocked: fatal"));
+            test_ws::deliver(&sockets.get(0), &closed_frame("blocked: first"));
+            let err = {
+                use futures::future::{Either, select};
+                match select(restore, Box::pin(test_ws::tick(20))).await {
+                    Either::Left((result, _)) => result.err().unwrap(),
+                    Either::Right(_) => unreachable!("restore did not settle early"),
+                }
+            };
+            assert!(
+                matches!(&err, NostrAuthError::BunkerRelayRefused { reason } if reason.contains("blocked: fatal")),
+                "{err:?}"
+            );
         }
 
         #[wasm_bindgen_test]
