@@ -1364,26 +1364,17 @@ mod tampered_bunker {
 
     #[wasm_bindgen_test]
     async fn bunker_reply_with_a_changed_field_is_refused() {
-        let cases: [(Forgery, &str); 4] = [
-            (|u, r| changed(u, r, |e| e.kind = Kind::Metadata), "kind"),
-            (
-                |u, r| changed(u, r, |e| e.tags = Tags::from_list(vec![Tag::hashtag("b")])),
-                "tags",
-            ),
-            (
-                |u, r| changed(u, r, |e| "other".clone_into(&mut e.content)),
-                "content",
-            ),
-            (
-                |u, r| changed(u, r, |e| e.created_at = Timestamp::from_secs(1_700_000_001)),
-                "created_at",
-            ),
+        let cases: [Forgery; 4] = [
+            |u, r| changed(u, r, |e| e.kind = Kind::Metadata),
+            |u, r| changed(u, r, |e| e.tags = Tags::from_list(vec![Tag::hashtag("b")])),
+            |u, r| changed(u, r, |e| "other".clone_into(&mut e.content)),
+            |u, r| changed(u, r, |e| e.created_at = Timestamp::from_secs(1_700_000_001)),
         ];
-        for (forge, field) in cases {
+        for forge in cases {
             let err = forged_reply(forge).await;
             assert_eq!(
                 err.to_string(),
-                format!("Signing failed: signer changed the event {field}")
+                "Signing failed: signer returned an event other than the one requested"
             );
         }
     }
@@ -1408,7 +1399,7 @@ mod tampered_bunker {
         .await;
         assert_eq!(
             err.to_string(),
-            "Signing failed: signer returned an invalid signature"
+            "Signing failed: signer returned an event other than the one requested"
         );
     }
 

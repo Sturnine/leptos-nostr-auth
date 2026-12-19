@@ -52,8 +52,7 @@ pub(super) fn prepare(
 }
 
 /// Returns the verified value's JSON, never the signer's bytes, so extra fields cannot leave the
-/// crate. Each failure has its own text because without them a removed field check would fall
-/// through to the id check and go unnoticed.
+/// crate.
 #[cfg(not(feature = "ssr"))]
 pub(super) fn checked_event(
     request: &UnsignedEvent,
@@ -75,24 +74,10 @@ pub(super) fn checked_event(
         debug!("event: the signer's event is from another key");
         return Err(NostrAuthError::SignerKeyMismatch);
     }
-    if event.kind != request.kind {
-        return failed("signer changed the event kind");
-    }
-    if event.tags != request.tags {
-        return failed("signer changed the event tags");
-    }
-    if event.content != request.content {
-        return failed("signer changed the event content");
-    }
-    if event.created_at != request.created_at {
-        return failed("signer changed the event created_at");
-    }
-    // The fields already equal the request's, so this is also the id recomputation.
-    if event.id != request.compute_id() {
-        return failed("signer returned a wrong event id");
-    }
-    if !event.verify_signature() {
-        return failed("signer returned an invalid signature");
+    // The id equals the request's only once `verify` has checked it against the event's own fields;
+    // `verify_signature` alone trusts the claimed id.
+    if event.verify().is_err() || event.id != request.compute_id() {
+        return failed("signer returned an event other than the one requested");
     }
     Ok(event.as_json())
 }
@@ -229,6 +214,8 @@ mod tests {
         use nostr::types::Timestamp;
 
         const INVALID: &str = "Signing failed: signer returned an invalid event";
+        const OTHER_EVENT: &str =
+            "Signing failed: signer returned an event other than the one requested";
 
         fn session() -> (Keys, UnsignedEvent) {
             let keys = Keys::generate();
@@ -281,60 +268,6 @@ mod tests {
             assert!(!matches!(err, NostrAuthError::SignerKeyMismatch), "{err:?}");
         }
 
-        #[test]
-        fn returned_kind_changed() {
-            let (keys, request) = session();
-            let event = resigned(&keys, &request, |e| e.kind = Kind::Metadata);
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event kind"
-            );
-        }
-
-        #[test]
-        fn returned_tags_changed() {
-            let (keys, request) = session();
-            let event = resigned(&keys, &request, |e| {
-                e.tags = Tags::from_list(vec![Tag::hashtag("a")]);
-            });
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event tags"
-            );
-        }
-
-        #[test]
-        fn returned_content_changed() {
-            let (keys, request) = session();
-            let event = resigned(&keys, &request, |e| e.content = "other".to_owned());
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event content"
-            );
-        }
-
-        #[test]
-        fn returned_created_at_changed() {
-            let (keys, request) = session();
-            let event = resigned(&keys, &request, |e| e.created_at = Timestamp::from_secs(1));
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event created_at"
-            );
-        }
-
-        #[test]
-        fn returned_tags_reordered() {
-            let (keys, request) = session();
-            let event = resigned(&keys, &request, |e| {
-                e.tags = Tags::from_list(vec![Tag::hashtag("b"), Tag::hashtag("a")]);
-            });
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event tags"
-            );
-        }
-
         fn signed_over(keys: &Keys, request: &UnsignedEvent, id: EventId) -> String {
             let sig = keys.sign_schnorr(id.as_bytes());
             Event::new(
@@ -350,53 +283,37 @@ mod tests {
         }
 
         #[test]
-        fn returned_bad_id() {
+        fn returned_other_event_is_refused() {
             let (keys, request) = session();
-            let event = signed_over(&keys, &request, EventId::from_byte_array([7; 32]));
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer returned a wrong event id"
-            );
-        }
-
-        #[test]
-        fn returned_bad_sig() {
-            let (keys, request) = session();
-            let sig = keys.sign_schnorr([9; 32]);
-            let event = Event::new(
-                request.compute_id(),
-                request.pubkey,
-                request.created_at,
-                request.kind,
-                request.tags.clone(),
-                request.content.clone(),
-                sig,
-            )
-            .as_json();
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer returned an invalid signature"
-            );
-        }
-
-        #[test]
-        fn returned_sig_by_other_key() {
-            let (keys, request) = session();
-            let sig = Keys::generate().sign_schnorr(request.compute_id().as_bytes());
-            let event = Event::new(
-                request.compute_id(),
-                request.pubkey,
-                request.created_at,
-                request.kind,
-                request.tags.clone(),
-                request.content.clone(),
-                sig,
-            )
-            .as_json();
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer returned an invalid signature"
-            );
+            let wrong_sig = {
+                let sig = keys.sign_schnorr([9; 32]);
+                Event::new(
+                    request.compute_id(),
+                    request.pubkey,
+                    request.created_at,
+                    request.kind,
+                    request.tags.clone(),
+                    request.content.clone(),
+                    sig,
+                )
+                .as_json()
+            };
+            let cases = [
+                resigned(&keys, &request, |e| e.kind = Kind::Metadata),
+                resigned(&keys, &request, |e| {
+                    e.tags = Tags::from_list(vec![Tag::hashtag("a")]);
+                }),
+                resigned(&keys, &request, |e| {
+                    e.tags = Tags::from_list(vec![Tag::hashtag("b"), Tag::hashtag("a")]);
+                }),
+                resigned(&keys, &request, |e| e.content = "other".to_owned()),
+                resigned(&keys, &request, |e| e.created_at = Timestamp::from_secs(1)),
+                signed_over(&keys, &request, EventId::from_byte_array([7; 32])),
+                wrong_sig,
+            ];
+            for event in cases {
+                assert_eq!(judged(&keys, &request, &event), OTHER_EVENT, "{event}");
+            }
         }
 
         #[test]
@@ -475,10 +392,7 @@ mod tests {
             let (keys, mut request) = session();
             request.id = Some(request.compute_id());
             let event = signed_over(&keys, &request, EventId::from_byte_array([7; 32]));
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer returned a wrong event id"
-            );
+            assert_eq!(judged(&keys, &request, &event), OTHER_EVENT);
         }
 
         #[test]
@@ -510,13 +424,35 @@ mod tests {
         }
 
         #[test]
-        fn complete_return_is_judged_by_field() {
+        fn altered_fields_under_the_requested_id_and_signature_are_refused() {
+            let (keys, request) = session();
+            let good: serde_json::Value =
+                serde_json::from_str(&request.clone().finalize(&keys).unwrap().as_json()).unwrap();
+            let changes = [
+                ("content", serde_json::json!("changed")),
+                ("tags", serde_json::json!([["t", "z"]])),
+                ("kind", serde_json::json!(0)),
+                ("created_at", serde_json::json!(1_700_000_001)),
+            ];
+            for (field, value) in changes {
+                let mut forged = good.clone();
+                forged
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(field.to_owned(), value);
+                assert_eq!(
+                    judged(&keys, &request, &forged.to_string()),
+                    OTHER_EVENT,
+                    "{field}"
+                );
+            }
+        }
+
+        #[test]
+        fn complete_return_is_judged_by_pubkey_then_event() {
             let (keys, request) = session();
             let event = resigned(&keys, &request, |e| e.kind = Kind::Metadata);
-            assert_eq!(
-                judged(&keys, &request, &event),
-                "Signing failed: signer changed the event kind"
-            );
+            assert_eq!(judged(&keys, &request, &event), OTHER_EVENT);
             let other = Keys::generate();
             let forged = resigned(&other, &request, |e| e.pubkey = other.public_key());
             let err = checked_event(&request, keys.public_key(), &forged).unwrap_err();
