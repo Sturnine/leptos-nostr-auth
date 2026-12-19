@@ -70,7 +70,7 @@ fn Home() -> impl IntoView {
                         }
                     })}
                     <p>{move || auth.restore_error.get().map(|e| format!("Not restored: {e}"))}</p>
-                    <button on:click=move |_| auth.logout.run(())>"Forget saved session"</button>
+                    <button on:click=move |_| auth.forget_saved_session.run(())>"Forget saved session"</button>
                 </Show>
             }
         >
@@ -96,6 +96,7 @@ fn Home() -> impl IntoView {
 | `restore_error` | Why the saved session did not restore. Untrusted display text |
 | `show_login` | Opens the modal, or restores a saved passkey. With a saved ncryptsec it opens a password-only unlock step. Call it from a click handler |
 | `logout` | Logs out, deletes the saved session, closes the modal and ends a bunker session for good |
+| `forget_saved_session` | Deletes only the saved session: no logout, and the modal is untouched. For a "Forget saved session" button that must not end the current login |
 | `login` | `Callback<AuthResult>`: installs a session you built with the public signer types, saves it and closes the modal, as a login in the modal does. See [Your own login UI](#your-own-login-ui) |
 
 The full contracts are on [docs.rs](https://docs.rs/leptos-nostr-auth).
@@ -428,8 +429,8 @@ What is saved per method, besides the public key:
 | Raw `nsec` | Nothing: not saved at all |
 
 - **A failed restore keeps the session.** The user is logged out, `restore_error` says why, and
-  restore is tried again on the next load. Only `logout`, or a login as a different identity,
-  removes it. So show a "forget saved session" button when `has_saved_session` is true and
+  restore is tried again on the next load. Only `logout`, `forget_saved_session` or a login as a
+  different identity removes it. So show a "forget saved session" button when `has_saved_session` is true and
   `is_authenticated` is false, as in the quick start.
 - **Offer "Unlock" when `locked_session` is `Some`.** Call `show_login` from it, as in the quick
   start, and keep "Forget saved session" beside it in every case. A saved ncryptsec otherwise

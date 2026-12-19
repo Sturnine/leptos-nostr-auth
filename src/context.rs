@@ -55,7 +55,7 @@ pub struct NostrAuthContext {
     pub is_restoring: Signal<bool>,
     /// `true` when localStorage holds a decodable session, restored or not, whether or not
     /// `persist_session` is on. Use it with `is_authenticated` to offer a "forget saved session"
-    /// control that calls `logout`.
+    /// control that calls `forget_saved_session`.
     ///
     /// False on the first hydrated render.
     pub has_saved_session: Signal<bool>,
@@ -98,6 +98,13 @@ pub struct NostrAuthContext {
     /// the previous session, and closes the modal. Its result is dropped without a trace if the
     /// provider is gone.
     pub login: Callback<AuthResult>,
+    /// Delete the saved session and nothing else: the user stays logged in, a login in the modal
+    /// continues and the modal stays open.
+    ///
+    /// A reload then starts logged out, and other tabs log out through their `storage` event. A
+    /// restore in flight finds nothing stored and is dropped, ending `is_restoring`, and
+    /// `restore_error` is cleared. Use [`logout`](Self::logout) to end the session too.
+    pub forget_saved_session: Callback<()>,
 }
 
 fn replace_auth(
@@ -465,6 +472,12 @@ pub fn NostrAuthProvider(
     })
     .into();
 
+    let forget_saved_session = Callback::new(move |(): ()| {
+        debug!("forgetting the saved session");
+        delete_stored_session();
+        cancel_restore();
+    });
+
     let logout = Callback::new(move |(): ()| {
         debug!("logout");
         attempt.cancel();
@@ -523,6 +536,7 @@ pub fn NostrAuthProvider(
         show_login,
         logout,
         login,
+        forget_saved_session,
     });
 
     let on_close_callback = Callback::new(move |(): ()| {
@@ -667,6 +681,17 @@ mod headless {
         AuthResult::ReadOnly(ReadOnlyHandle {
             public_key: nostr::key::PublicKey::from_hex(USER).unwrap(),
         })
+    }
+
+    #[test]
+    fn forget_saved_session_keeps_the_login() {
+        let (owner, ctx) = mounted();
+        owner.with(|| {
+            ctx.login.run(read_only());
+            ctx.forget_saved_session.run(());
+            assert!(ctx.is_authenticated.get_untracked());
+            assert!(!ctx.has_saved_session.get_untracked());
+        });
     }
 
     #[test]
