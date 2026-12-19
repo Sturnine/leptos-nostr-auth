@@ -66,7 +66,8 @@ pub use signers::{
     BunkerSession, Nip07Handle, PasskeySession, RawKeySession, ReadOnlyHandle, run_ncryptsec_worker,
 };
 pub use types::{
-    AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, PersistedSession,
+    AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, NostrAuthStrings,
+    PersistedSession,
 };
 
 mod types;
