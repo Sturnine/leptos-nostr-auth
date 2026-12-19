@@ -290,6 +290,10 @@ pub fn NostrAuthModal(
     /// Library configuration.
     #[prop(optional)]
     config: Option<NostrAuthConfig>,
+    /// Shows the saved key on the unlock step, in place of its npub: a display name or a shortened
+    /// key.
+    #[prop(optional, into)]
+    format_key: Option<Callback<PublicKey, String>>,
 ) -> impl IntoView {
     let config = StoredValue::new(config.unwrap_or_default());
 
@@ -477,6 +481,7 @@ pub fn NostrAuthModal(
                                         saved=saved
                                         locked=locked
                                         report=report
+                                        format_key=format_key
                                         config=config.get_value()
                                     />
                                 }.into_any(),
@@ -1414,12 +1419,18 @@ fn StepNcryptsecUnlock(
     saved: Signal<Option<PersistedSession>>,
     locked: Signal<Option<LockedSession>>,
     report: Callback<NostrAuthError>,
+    format_key: Option<Callback<PublicKey, String>>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
     const KEY_CHANGED: &str = "Your saved key has changed. Paste your ncryptsec1... key.";
 
     let form = DecryptForm::new(attempt, on_auth, set_error, config);
-    let who = move || locked.with(|locked| locked.as_ref().map(LockedSession::npub));
+    let who = move || {
+        locked.with(|locked| {
+            let locked = locked.as_ref()?;
+            Some(format_key.map_or_else(|| locked.npub(), |format| format.run(locked.public_key)))
+        })
+    };
 
     let to_full_step = move |message: Option<&str>| {
         attempt.cancel();
@@ -1922,7 +1933,11 @@ mod tests {
     const CRYPTSEC: &str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p";
 
     #[cfg(feature = "ssr")]
-    fn unlock_html(saved: Option<PersistedSession>, locked: Option<LockedSession>) -> String {
+    fn unlock_html(
+        saved: Option<PersistedSession>,
+        locked: Option<LockedSession>,
+        format_key: Option<Callback<PublicKey, String>>,
+    ) -> String {
         in_owner(|set_error, on_auth| {
             let (_, set_step) = signal(ModalStep::NcryptsecUnlock);
             view! {
@@ -1934,6 +1949,7 @@ mod tests {
                     saved=Signal::stored(saved)
                     locked=Signal::stored(locked)
                     report=Callback::new(|_| {})
+                    format_key=format_key
                     config=NostrAuthConfig::default()
                 />
             }
@@ -1987,7 +2003,7 @@ mod tests {
         assert_inputs_autocomplete(&bunker_html(), &["off"]);
         assert_inputs_autocomplete(&ncryptsec_html(), &["off", "current-password"]);
         assert_inputs_autocomplete(
-            &unlock_html(Some(saved_ncryptsec()), Some(locked_ncryptsec())),
+            &unlock_html(Some(saved_ncryptsec()), Some(locked_ncryptsec()), None),
             &["current-password"],
         );
         assert_inputs_autocomplete(&read_only_html(), &["off"]);
@@ -1998,7 +2014,7 @@ mod tests {
     fn unlock_step_html() {
         let saved = saved_ncryptsec();
         let npub = locked_ncryptsec().npub();
-        let html = unlock_html(Some(saved), Some(locked_ncryptsec()));
+        let html = unlock_html(Some(saved), Some(locked_ncryptsec()), None);
         assert!(
             html.contains(r#"data-nostr-step="ncryptsec-unlock""#),
             "{html}"
@@ -2008,12 +2024,24 @@ mod tests {
         assert!(html.contains("Use a different key"), "{html}");
         assert!(!html.contains("data-nostr-busy"), "{html}");
         assert!(!html.contains(CRYPTSEC), "{html}");
-        let gone = unlock_html(Some(saved_ncryptsec()), None);
+        let gone = unlock_html(Some(saved_ncryptsec()), None, None);
         assert!(
             gone.contains("Enter the password for your saved key."),
             "{gone}"
         );
         assert!(!gone.contains("<code"), "{gone}");
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn unlock_step_shows_the_formatted_key() {
+        let shown = unlock_html(
+            Some(saved_ncryptsec()),
+            Some(locked_ncryptsec()),
+            Some(Callback::new(|_: PublicKey| "Alice".to_owned())),
+        );
+        assert!(shown.contains("Alice"), "{shown}");
+        assert!(!shown.contains(&locked_ncryptsec().npub()), "{shown}");
     }
 
     #[cfg(feature = "ssr")]

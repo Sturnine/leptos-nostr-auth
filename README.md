@@ -521,6 +521,23 @@ element with `aria-live="polite"`, which is empty when idle. The extension, pass
 waiting steps have a Cancel button, `[data-nostr-cancel]`. Cancel on the extension step returns to
 the method list; on the others it stops the attempt and stays on the step.
 
+The unlock step shows the saved key as an npub. To show a name or a shortened key instead, pass
+`format_key` to `NostrAuthProvider` or `NostrAuthModal`:
+
+```rust,no_run
+# use leptos::prelude::*;
+use leptos_nostr_auth::NostrAuthProvider;
+
+# #[component] fn App() -> impl IntoView {
+view! {
+    <NostrAuthProvider format_key=|key: nostr::key::PublicKey| {
+        let hex = key.to_hex();
+        format!("{}…{}", &hex[..6], &hex[hex.len() - 4..])
+    }>"…"</NostrAuthProvider>
+}
+# }
+```
+
 ## Raw nsec paste
 
 ```toml
