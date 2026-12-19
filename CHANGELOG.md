@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- Add an opt-in tracing feature that traces each auth step
+
+### Changed
+
+- Log through tracing instead of the browser console
+- Require nostr 0.45.11
+- Give one SigningFailed text for any altered event
+- **Breaking:** Make PersistedSession an enum, dropping 0.4 sessions
+- Restore a bunker session by asking all its relays at once
+
+### Fixed
+
+- Report a saved session only once its write succeeded
+- Read secret fields only on submit
+- **Breaking:** Return an error when the configured ncryptsec worker won't start
+- Read the saved session when a login or restore lands
+- Say an unlock can take up to a minute
+
+### Documentation
+
+- Explain when the saved session is read from storage
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -175,7 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release.
 
-[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.0...v0.3.1
