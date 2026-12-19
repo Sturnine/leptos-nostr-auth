@@ -113,6 +113,8 @@ pub(crate) struct ProviderLink {
     pub(crate) saved: Signal<Option<PersistedSession>>,
     /// Shows an unlock failure that sends the person to the full step.
     pub(crate) report_error: Callback<NostrAuthError>,
+    /// Set just before `on_auth` runs for a passkey the person just created.
+    pub(crate) created: StoredValue<bool>,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -1003,6 +1005,7 @@ fn StepPasskey(
     let (sub_step, set_sub_step) = signal(PasskeySubStep::Choose);
     let rp_id = StoredValue::new(config.rp_id);
     let rp_name = StoredValue::new(config.rp_name);
+    let created = use_context::<ProviderLink>().map(|link| link.created);
 
     let (orphan, set_orphan) = signal(false);
 
@@ -1015,7 +1018,12 @@ fn StepPasskey(
                 set_orphan.set(false);
                 attempt.spawn(async move {
                     match pending.finish().await {
-                        Ok(session) => on_auth.run(AuthResult::Passkey(session)),
+                        Ok(session) => {
+                            if let Some(created) = created {
+                                created.set_value(creating);
+                            }
+                            on_auth.run(AuthResult::Passkey(session));
+                        }
                         Err(e) => {
                             debug!(error = %e, creating, "passkey ceremony failed");
                             set_orphan

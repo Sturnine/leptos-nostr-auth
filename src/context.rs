@@ -119,6 +119,14 @@ pub struct NostrAuthContext {
     pub retry_restore: Callback<()>,
     /// `true` while [`unlock`](Self::unlock) decrypts. The modal's own unlock step does not set it.
     pub is_unlocking: Signal<bool>,
+    /// `true` when the last login was a passkey made by "Create new Nostr identity" in the modal,
+    /// not a restore of an existing one: the moment to offer a first-run step such as a profile or
+    /// a key backup.
+    ///
+    /// Any other login, including `login` and `unlock`, a logout and a logout in another tab reset
+    /// it to `false`. A reload does too, so act on it when it turns `true`. A passkey you create
+    /// yourself and pass to `login` is not flagged.
+    pub created_identity: Signal<bool>,
     unlock_link: UnlockLink,
 }
 
@@ -403,6 +411,8 @@ pub fn NostrAuthProvider(
 
     let attempt = Attempt::new();
     let unlock_attempt = Attempt::new();
+    let created = StoredValue::new(false);
+    let (created_identity, set_created_identity) = signal(false);
     let (unlocking, set_unlocking) = signal(false);
     let restore_handle = StoredValue::new(None::<AbortHandle>);
 
@@ -457,6 +467,7 @@ pub fn NostrAuthProvider(
                 set_show_modal.set(false);
             }
             unlock_attempt.cancel();
+            set_created_identity.set(false);
             cancel_restore();
             replace_auth(auth, set_auth, None);
         }
@@ -622,6 +633,7 @@ pub fn NostrAuthProvider(
         debug!("logout");
         attempt.cancel();
         unlock_attempt.cancel();
+        set_created_identity.set(false);
         set_show_modal.set(false);
         cancel_restore();
         delete_stored_session();
@@ -634,6 +646,7 @@ pub fn NostrAuthProvider(
             pubkey = %result.public_key(),
             "login completed"
         );
+        set_created_identity.set(false);
         cancel_restore();
         let next = result.to_persisted_session();
         let stored = cfg.with_value(|c| read_session(&c.storage_key));
@@ -670,6 +683,12 @@ pub fn NostrAuthProvider(
         install.run(result);
     });
 
+    let modal_login = Callback::new(move |result: AuthResult| {
+        let new_identity = created.try_update_value(core::mem::take).unwrap_or(false);
+        login.run(result);
+        set_created_identity.set(new_identity);
+    });
+
     let report_error = Callback::new(move |error: NostrAuthError| {
         set_restore_error.set(Some(error));
     });
@@ -689,6 +708,7 @@ pub fn NostrAuthProvider(
         forget_saved_session,
         retry_restore,
         is_unlocking: unlocking.into(),
+        created_identity: created_identity.into(),
         unlock_link: UnlockLink {
             cfg,
             saved: stored_session,
@@ -710,6 +730,7 @@ pub fn NostrAuthProvider(
         locked: locked_session,
         saved: stored_session.into(),
         report_error,
+        created,
     };
 
     view! {
@@ -718,7 +739,7 @@ pub fn NostrAuthProvider(
         <Provider value=link>
             <NostrAuthModal
                 open=Signal::from(show_modal)
-                on_auth=login
+                on_auth=modal_login
                 on_close=on_close_callback
                 config=cfg.get_value()
             />
@@ -871,6 +892,15 @@ mod headless {
                 Some(Err(NostrAuthError::InvalidNcryptsec(_)))
             ));
             assert!(!ctx.is_unlocking.get_untracked());
+        });
+    }
+
+    #[test]
+    fn a_headless_login_is_not_a_created_identity() {
+        let (owner, ctx) = mounted();
+        owner.with(|| {
+            ctx.login.run(read_only());
+            assert!(!ctx.created_identity.get_untracked());
         });
     }
 

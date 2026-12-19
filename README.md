@@ -99,6 +99,7 @@ fn Home() -> impl IntoView {
 | `forget_saved_session` | Deletes only the saved session: no logout, and the modal is untouched. For a "Forget saved session" button that must not end the current login |
 | `retry_restore` | Tries the saved session again now, for a "Retry" beside `restore_error`. Does nothing while logged in or restoring. A saved passkey or ncryptsec still waits for `show_login` |
 | `is_unlocking` | `true` while `unlock` decrypts |
+| `created_identity` | `true` when the last login was a passkey made by "Create new Nostr identity", not a restore. Offer first-run steps, such as a profile or a key backup, when it turns `true` |
 | `login` | `Callback<AuthResult>`: installs a session you built with the public signer types, saves it and closes the modal, as a login in the modal does. See [Your own login UI](#your-own-login-ui) |
 
 The full contracts are on [docs.rs](https://docs.rs/leptos-nostr-auth).
