@@ -377,6 +377,10 @@ pub fn NostrAuthProvider(
     /// persistence on).
     #[prop(optional)]
     config: Option<NostrAuthConfig>,
+    /// Shows the saved key on the password-only unlock step in place of its npub: a display name or
+    /// a shortened key.
+    #[prop(optional, into)]
+    format_key: Option<Callback<nostr::key::PublicKey, String>>,
     children: Children,
 ) -> impl IntoView {
     let config = config.unwrap_or_default();
@@ -742,6 +746,7 @@ pub fn NostrAuthProvider(
                 on_auth=modal_login
                 on_close=on_close_callback
                 config=cfg.get_value()
+                format_key=format_key.unwrap_or_else(|| Callback::new(|key| npub_or_hex(&key)))
             />
         </Provider>
     }
