@@ -105,6 +105,13 @@ pub struct NostrAuthContext {
     /// restore in flight finds nothing stored and is dropped, ending `is_restoring`, and
     /// `restore_error` is cleared. Use [`logout`](Self::logout) to end the session too.
     pub forget_saved_session: Callback<()>,
+    /// Try the saved session again now instead of at the next load: for a "Retry" beside a
+    /// `restore_error` such as a bunker timeout.
+    ///
+    /// It does nothing while logged in or while a restore runs. A saved bunker or extension
+    /// restores again, clearing `restore_error` first. A saved passkey or ncryptsec still waits for
+    /// `show_login`, and the error that says it can never open comes back at once.
+    pub retry_restore: Callback<()>,
 }
 
 fn replace_auth(
@@ -365,8 +372,7 @@ pub fn NostrAuthProvider(
 
     // Reads storage afresh, because a logout during the consumer's first render runs before this.
     // get_untracked() avoids re-running when a login saves the session.
-    Effect::new(move |_| {
-        set_settled.set(true);
+    let start_restore = move || {
         let session = stored_session.get_untracked();
         match (plan_for(session.as_ref()), session) {
             (RestorePlan::Restore, Some(session)) => {
@@ -406,6 +412,20 @@ pub fn NostrAuthProvider(
             }
             _ => debug!("no stored session to restore"),
         }
+    };
+
+    Effect::new(move |_| {
+        set_settled.set(true);
+        start_restore();
+    });
+
+    let retry_restore = Callback::new(move |(): ()| {
+        if restoring.get_untracked() || auth.with_untracked(Option::is_some) {
+            return;
+        }
+        debug!("retrying the restore");
+        set_restore_error.set(None);
+        start_restore();
     });
 
     let public_key = Signal::derive(move || auth.with(|a| a.as_ref().map(AuthResult::public_key)));
@@ -537,6 +557,7 @@ pub fn NostrAuthProvider(
         logout,
         login,
         forget_saved_session,
+        retry_restore,
     });
 
     let on_close_callback = Callback::new(move |(): ()| {
@@ -691,6 +712,17 @@ mod headless {
             ctx.forget_saved_session.run(());
             assert!(ctx.is_authenticated.get_untracked());
             assert!(!ctx.has_saved_session.get_untracked());
+        });
+    }
+
+    #[test]
+    fn retry_restore_is_a_no_op_when_logged_in() {
+        let (owner, ctx) = mounted();
+        owner.with(|| {
+            ctx.login.run(read_only());
+            ctx.retry_restore.run(());
+            assert!(ctx.is_authenticated.get_untracked());
+            assert!(!ctx.is_restoring.get_untracked());
         });
     }
 
