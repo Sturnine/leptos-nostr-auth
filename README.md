@@ -53,7 +53,7 @@ fn main() {
 fn Home() -> impl IntoView {
     let auth = use_nostr_auth();
     view! {
-        // Beside the login button, never instead of it: a restore can take minutes
+        // Beside the login button, never instead of it: a restore can take a while
         <Show when=move || auth.is_restoring.get()>
             <p aria-live="polite">"Restoring session…"</p>
         </Show>
@@ -191,7 +191,7 @@ The defaults suit most apps.
 | `storage_key` | `"leptos_nostr_auth_session"` | localStorage key |
 | `allowed_methods` | `LoginMethod::all()` | Methods shown; the modal fixes their order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
 | `close_on_backdrop_click`, `close_on_escape` | `true` | |
-| `bunker_timeout_secs` | `30` | Per relay and per step, not per call |
+| `bunker_timeout_secs` | `30` | Per relay and per step, not per call. A restore asks all relays at once: opening takes up to this long, then the signer gets as long again to answer |
 | `rp_id` | `None`: the page's hostname, or `localhost` | Leave it unset. See [Passkeys](#passkeys) |
 | `rp_name` | `"Nostr App"` | Shown in the passkey prompt |
 | `ncryptsec_worker_url` | `None` | Worker script for `ncryptsec` decryption. See [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread) |
@@ -410,10 +410,11 @@ What is saved per method, besides the public key:
   key that does not match its ncryptsec only shows when the unlock decrypts it: then
   `restore_error` says why, the modal moves to the full ncryptsec step, and `locked_session` stays
   `Some`. A login or a logout removes it.
-- **Never hide the login button behind `is_restoring`.** With a relay down a restore can take
-  minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`, or with
-  `ExtensionNotFound` if `window.nostr` never appears. A login or logout
-  ends it at once. It is false on the first hydrated render.
+- **Never hide the login button behind `is_restoring`.** A bunker restore asks every relay at
+  once: opening takes up to `bunker_timeout_secs`, then the signer gets as long again to answer,
+  or minutes when it asks for approval. An extension restore gives up after 30 s with
+  `ExtensionTimeout`, or with `ExtensionNotFound` if `window.nostr` never appears. A login or
+  logout ends it at once. It is false on the first hydrated render.
 - An extension that asks permission on every call prompts on every load until the user forgets
   the session.
 - **A login replaces the saved session, even for the same key.** Someone with a saved extension

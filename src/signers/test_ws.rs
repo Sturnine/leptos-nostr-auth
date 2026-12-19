@@ -3,7 +3,7 @@ use js_sys::{Array, Function, Object, Promise, Reflect};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-// `wss://hang.*` never opens; any other URL opens after 5 ms.
+// `wss://hang.*` never opens, `wss://fail.*` errors after 5 ms; any other URL opens after 5 ms.
 pub fn install() {
     js_sys::eval(
         r"globalThis.window = globalThis;
@@ -15,7 +15,11 @@ pub fn install() {
         globalThis.WebSocket = class {
           constructor(url) {
             this.url = url; this.readyState = 0; this.sent = []; this.seen = 0; globalThis.__ws.push(this);
-            if (!url.includes('hang')) setTimeout(() => {
+            if (url.includes('fail')) setTimeout(() => {
+              if (this.readyState !== 0) return;
+              this.readyState = 3; if (this.onerror) this.onerror({});
+            }, 5);
+            else if (!url.includes('hang')) setTimeout(() => {
               if (this.readyState !== 0) return;
               this.readyState = 1; if (this.onopen) this.onopen({});
             }, 5);
@@ -70,6 +74,16 @@ pub fn deliver(ws: &JsValue, frame: &str) {
         .unwrap()
         .unchecked_into();
     on.call1(ws, &event).unwrap();
+}
+
+pub fn remote_close(ws: &JsValue) {
+    Reflect::set(ws, &"readyState".into(), &3.into()).unwrap();
+    if let Ok(on) = Reflect::get(ws, &"onclose".into())
+        .unwrap()
+        .dyn_into::<Function>()
+    {
+        on.call1(ws, &Object::new()).unwrap();
+    }
 }
 
 pub async fn tick(ms: u32) {

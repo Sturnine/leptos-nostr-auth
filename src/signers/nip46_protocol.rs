@@ -596,6 +596,9 @@ pub(super) enum Effect<W> {
     Prompt { request_id: String, url: HttpsUrl },
     /// Close the socket, so the next call resubscribes.
     CloseSocket,
+    /// Racing relays only: this relay refused with the sanitised `reason`, and the request stays
+    /// pending for the others. Close its socket.
+    DropRelay { reason: String },
 }
 
 pub(super) type ReconnectOutcome = Result<(), NostrAuthError>;
@@ -693,6 +696,8 @@ pub(super) struct Inflight<W> {
     entries: HashMap<String, Pending<W>>,
     /// The relay on the current socket sent a NIP-42 challenge.
     auth_requested: bool,
+    /// The last frame carried an `auth_url`, shown or not.
+    auth_url_frame: bool,
     /// A request timed out on the current socket while others were still pending.
     suspect: bool,
 }
@@ -702,6 +707,7 @@ impl<W> Default for Inflight<W> {
         Self {
             entries: HashMap::new(),
             auth_requested: false,
+            auth_url_frame: false,
             suspect: false,
         }
     }
@@ -783,6 +789,32 @@ impl<W> Inflight<W> {
 
     /// A dropped frame yields no effects and the request stays pending.
     pub(super) fn on_frame(&mut self, data: &str, peer: &Peer) -> Vec<Effect<W>> {
+        self.dispatch(data, peer, false)
+    }
+
+    /// `on_frame` for one socket of a restore racing several relays. A refusal by this relay
+    /// yields `DropRelay` instead of failing the request. Also returns whether this frame was a
+    /// NIP-42 challenge, which `auth_requested` keeps only as an aggregate, and whether it carried
+    /// an `auth_url`. A repeat `auth_url` after the first yields no second prompt, so a dismissed
+    /// one stays dismissed.
+    pub(super) fn on_race_frame(
+        &mut self,
+        data: &str,
+        peer: &Peer,
+    ) -> (Vec<Effect<W>>, bool, bool) {
+        let prior = core::mem::replace(&mut self.auth_requested, false);
+        self.auth_url_frame = false;
+        let effects = self.dispatch(data, peer, true);
+        let asked = self.auth_requested;
+        self.auth_requested = prior || asked;
+        (effects, asked, self.auth_url_frame)
+    }
+
+    pub(super) const fn set_auth_requested(&mut self, asked: bool) {
+        self.auth_requested = asked;
+    }
+
+    fn dispatch(&mut self, data: &str, peer: &Peer, racing: bool) -> Vec<Effect<W>> {
         trace!(len = data.len(), "nip46: relay frame received");
         if data.len() > MAX_FRAME_CHARS {
             debug!(len = data.len(), "nip46: dropped an oversize frame");
@@ -796,17 +828,22 @@ impl<W> Inflight<W> {
             RelayMessage::Event {
                 subscription_id,
                 event,
-            } if subscription_id.as_str() == SUBSCRIPTION_ID => self.on_event(&event, peer),
+            } if subscription_id.as_str() == SUBSCRIPTION_ID => self.on_event(&event, peer, racing),
             RelayMessage::Ok {
                 event_id,
                 status: false,
                 message,
-            } => self.on_rejected(event_id, &message),
+            } => self.on_rejected(event_id, &message, racing),
             RelayMessage::Closed {
                 subscription_id,
                 message,
             } if subscription_id.as_str() == SUBSCRIPTION_ID => {
                 debug!("nip46: relay closed the subscription");
+                if racing {
+                    return vec![Effect::DropRelay {
+                        reason: sanitize_remote_text(&message),
+                    }];
+                }
                 let mut effects = self.fail_all(&message);
                 effects.push(Effect::CloseSocket);
                 effects
@@ -825,7 +862,7 @@ impl<W> Inflight<W> {
 
     /// A response event. Nothing past `verify` runs for an unverified frame, so no link, identity
     /// or result can come from one.
-    fn on_event(&mut self, event: &Event, peer: &Peer) -> Vec<Effect<W>> {
+    fn on_event(&mut self, event: &Event, peer: &Peer, racing: bool) -> Vec<Effect<W>> {
         if event.kind != Kind::NostrConnect {
             trace!("nip46: dropped an event of another kind");
             return Vec::new();
@@ -861,7 +898,7 @@ impl<W> Inflight<W> {
                 Vec::new()
             }
             Ok(NostrConnectMessage::Response { id, result, error }) => {
-                self.on_response(&id, result, error)
+                self.on_response(&id, result, error, racing)
             }
             // A non-string `result` fails the whole parse. A known id still gets a prompt error.
             Err(_) => serde_json::from_str::<ResponseId>(&plaintext).map_or_else(
@@ -882,6 +919,7 @@ impl<W> Inflight<W> {
         id: &str,
         result: Option<String>,
         error: Option<String>,
+        racing: bool,
     ) -> Vec<Effect<W>> {
         let Some(entry) = self.entries.get_mut(id) else {
             trace!("nip46: response for an unknown or settled request");
@@ -895,8 +933,12 @@ impl<W> Inflight<W> {
                 debug!(method = %method, "nip46: refused the signer's approval link");
                 return self.settle(id, Err(RpcFailure::Malformed(REFUSED_AUTH_URL)));
             };
-            entry.auth_seen = true;
+            let repeat = core::mem::replace(&mut entry.auth_seen, true);
+            self.auth_url_frame = true;
             debug!(method = %method, "nip46: signer asked for approval");
+            if racing && repeat {
+                return Vec::new();
+            }
             return vec![Effect::Prompt {
                 request_id: id.to_owned(),
                 url,
@@ -912,7 +954,7 @@ impl<W> Inflight<W> {
         self.settle(id, outcome)
     }
 
-    fn on_rejected(&mut self, event_id: EventId, message: &str) -> Vec<Effect<W>> {
+    fn on_rejected(&mut self, event_id: EventId, message: &str, racing: bool) -> Vec<Effect<W>> {
         let Some(id) = self
             .entries
             .iter()
@@ -923,11 +965,15 @@ impl<W> Inflight<W> {
             return Vec::new();
         };
         debug!("nip46: relay rejected a request");
+        let reason = sanitize_remote_text(message);
+        if racing {
+            return vec![Effect::DropRelay { reason }];
+        }
         let signer_answered = self.entries.get(&id).is_some_and(|entry| entry.auth_seen);
         self.settle(
             &id,
             Err(RpcFailure::Relay {
-                reason: sanitize_remote_text(message),
+                reason,
                 signer_answered,
             }),
         )
@@ -966,11 +1012,18 @@ impl<W> Inflight<W> {
         })
     }
 
+    /// Only the first entry gets `failure` and the rest get `SessionClosed`, which is right only
+    /// because a restore has one entry.
+    pub(super) fn fail_pending(&mut self, failure: RpcFailure) -> Vec<Effect<W>> {
+        let mut failure = Some(failure);
+        self.fail_all_with(|_| failure.take().unwrap_or(RpcFailure::SessionClosed))
+    }
+
     pub(super) fn fail_session_closed(&mut self) -> Vec<Effect<W>> {
         self.fail_all_with(|_| RpcFailure::SessionClosed)
     }
 
-    fn fail_all_with(&mut self, failure: impl Fn(bool) -> RpcFailure) -> Vec<Effect<W>> {
+    fn fail_all_with(&mut self, mut failure: impl FnMut(bool) -> RpcFailure) -> Vec<Effect<W>> {
         if !self.entries.is_empty() {
             debug!(
                 pending = self.entries.len(),
@@ -1923,6 +1976,18 @@ mod tests {
     }
 
     #[test]
+    fn racing_repeat_auth_url_raises_no_second_prompt_but_is_reported() {
+        let mut fx = Fx::new(NostrConnectMethod::SignEvent);
+        let peer = fx.peer();
+        let challenge = frame(&auth_url_event(&fx, TOKEN_URL));
+        let (effects, _, carried) = fx.inflight.on_race_frame(&challenge, &peer);
+        assert!(carried && matches!(effects.as_slice(), [Effect::Prompt { .. }]));
+        let (effects, _, carried) = fx.inflight.on_race_frame(&challenge, &peer);
+        assert!(carried && effects.is_empty());
+        assert!(fx.auth_seen() && fx.pending());
+    }
+
+    #[test]
     fn second_auth_url_replaces_the_first() {
         let mut fx = Fx::new(NostrConnectMethod::SignEvent);
         let mut prompts = PromptList::default();
@@ -2204,6 +2269,27 @@ mod tests {
         assert_eq!(effects.len(), 2);
         assert!(effects.iter().any(|e| matches!(e, Effect::CloseSocket)));
         assert!(!fx.pending());
+    }
+
+    #[test]
+    fn racing_refusals_drop_the_relay_and_keep_the_request_pending() {
+        let mut fx = Fx::new(NostrConnectMethod::GetPublicKey);
+        let peer = fx.peer();
+        let (effects, asked, _) = fx.inflight.on_race_frame(&closed(SUBSCRIPTION_ID), &peer);
+        assert!(!asked);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::DropRelay { reason }] if reason == "blocked: mock"
+        ));
+        let (effects, ..) = fx
+            .inflight
+            .on_race_frame(&ok_false(other_event_id()), &peer);
+        assert!(matches!(effects.as_slice(), [Effect::DropRelay { .. }]));
+        let (effects, asked, _) = fx
+            .inflight
+            .on_race_frame(&RelayMessage::auth("c").as_json(), &peer);
+        assert!(effects.is_empty() && asked);
+        assert!(fx.pending());
     }
 
     #[test]
