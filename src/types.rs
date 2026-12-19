@@ -435,6 +435,116 @@ impl LoginMethod {
     }
 }
 
+macro_rules! strings {
+    ($($name:ident = $default:literal,)*) => {
+        /// Every sentence and label the modal shows, for a host that words them itself or
+        /// translates them. [`Default`] is the English the modal shipped with.
+        ///
+        /// Errors that come from [`NostrAuthError`] keep their own text. Match the error you
+        /// receive to word it yourself.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[expect(
+            clippy::exhaustive_structs,
+            reason = "consumers construct this with struct update syntax"
+        )]
+        pub struct NostrAuthStrings {
+            $(
+                #[doc = concat!("Default: \"", $default, "\"")]
+                pub $name: String,
+            )*
+        }
+
+        impl Default for NostrAuthStrings {
+            fn default() -> Self {
+                Self { $($name: $default.to_owned(),)* }
+            }
+        }
+    };
+}
+
+strings! {
+    title_method_select = "Connect to Nostr",
+    title_extension = "Browser Extension",
+    title_bunker = "Nostr Connect",
+    title_passkey = "Passkey",
+    title_read_only = "Read-Only Access",
+    title_ncryptsec = "Encrypted Key",
+    title_unlock = "Unlock your key",
+    title_secret_key = "Secret Key",
+    back_label = "Back to login methods",
+    close_label = "Close login modal",
+    login_with = "Login with {method}",
+    recommended = "Recommended",
+    more_options = "More options",
+    advanced = "Advanced",
+    method_passkey = "Passkey",
+    method_extension = "Browser Extension",
+    method_bunker = "Nostr Connect",
+    method_ncryptsec = "Encrypted Key",
+    method_read_only = "Read-Only",
+    method_secret_key = "Secret Key",
+    subtitle_passkey_apple = "Face ID, Touch ID or a security key",
+    subtitle_passkey_other = "Windows Hello · Android biometric",
+    subtitle_extension = "Alby, nos2x, Nostr KeyX, and more",
+    subtitle_bunker = "Paste a bunker:// URI from nsecBunker or Amber",
+    subtitle_ncryptsec = "Decrypt an ncryptsec1... key with your password",
+    subtitle_read_only = "Paste an npub — browse without posting",
+    subtitle_secret_key = "⚠️ Paste nsec — not recommended for web use",
+    cancel = "Cancel",
+    try_again = "Try again",
+    choose_another_method = "Choose a different method",
+    waiting_extension = "Waiting for extension approval…",
+    bunker_intro_before = "Paste a ",
+    bunker_intro_after = " URI from nsecBunker, Amber, or any NIP-46 signer.",
+    bunker_tip = "A bunker URI can hold a one-time secret, so keep it off shared screens. If a retry fails, the secret may be used up: get a new URI from your signer.",
+    amber_tip = "Using Amber? Open Amber → Settings → Enable NIP-46 Bunker → copy the URI here.",
+    bunker_placeholder = "bunker://...",
+    bunker_input_label = "Bunker URI",
+    bunker_empty_error = "Please paste a bunker:// URI.",
+    connect = "Connect",
+    connecting = "Connecting…",
+    passkey_orphan = "A passkey may have been saved anyway. Remove the 'nostr' passkey from your password manager or device before trying again.",
+    passkey_waiting = "Complete the biometric prompt…",
+    passkey_intro = "Your Nostr identity is derived from your passkey using a deterministic algorithm. A synced passkey gives the same Nostr key on your devices wherever this library runs with the same RP ID.",
+    passkey_create = "Create new Nostr identity",
+    passkey_restore = "I already have a Nostr passkey — restore it",
+    read_only_info = "Read-only mode — you can browse but cannot post or send messages.",
+    read_only_warning = "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field.",
+    read_only_placeholder = "npub1... or nprofile1...",
+    read_only_input_label = "Public key (npub or nprofile)",
+    read_only_submit = "Browse read-only",
+    ncryptsec_intro_before = "Paste your ",
+    ncryptsec_intro_after = " encrypted key and enter your password to decrypt it. A value no password can open is cleared from this field.",
+    ncryptsec_placeholder = "ncryptsec1...",
+    ncryptsec_input_label = "ncryptsec encrypted key",
+    ncryptsec_empty_error = "Please paste your ncryptsec1... key.",
+    password_placeholder = "Password",
+    password_input_label = "ncryptsec decryption password",
+    password_empty_error = "Please enter your password.",
+    decrypt = "Decrypt and sign in",
+    unlocking = "Unlocking your key, this can take up to a minute",
+    unlock_prompt_before = "Enter the password for ",
+    unlock_prompt_after = "",
+    unlock_prompt_anonymous = "Enter the password for your saved key.",
+    unlock = "Unlock",
+    use_different_key = "Use a different key",
+    saved_key_changed = "Your saved key has changed. Paste your ncryptsec1... key.",
+    approval_prompt = "Your remote signer asks you to approve a pending request",
+    approval_at = "Approve at ",
+    approval_dialog_label = "Approve a pending request",
+    dismiss_label = "Dismiss approval link",
+    dismiss = "Dismiss",
+    nsec_warn_heading = "⚠️ This is not recommended",
+    nsec_risk_script = "Any malicious script on this page can steal your key",
+    nsec_risk_clipboard = "Your clipboard may be monitored",
+    nsec_risk_alternative = "Use a browser extension or passkey instead",
+    nsec_warn_proceed = "If you understand the risks and still want to proceed, tap below.",
+    nsec_continue = "I understand the risks — continue",
+    nsec_placeholder = "nsec1... or 64-char hex",
+    nsec_input_label = "Secret key (nsec or hex)",
+    nsec_import = "Import secret key",
+}
+
 /// Configuration for [`crate::modal::NostrAuthModal`] and [`crate::context::NostrAuthProvider`].
 ///
 /// Construct with struct update syntax from [`Default`]:
@@ -502,6 +612,9 @@ pub struct NostrAuthConfig {
     /// stolen pairing key cannot decrypt. NIP-44 callers must keep those two. Only a fresh pairing
     /// sends it; restoring a saved session does not.
     pub bunker_perms: String,
+    /// The modal's wording (default: English). The unlock step's busy text and every message the
+    /// modal writes itself are here.
+    pub strings: NostrAuthStrings,
 }
 
 impl Default for NostrAuthConfig {
@@ -517,6 +630,7 @@ impl Default for NostrAuthConfig {
             rp_name: "Nostr App".to_owned(),
             ncryptsec_worker_url: None,
             bunker_perms: DEFAULT_BUNKER_PERMS.to_owned(),
+            strings: NostrAuthStrings::default(),
         }
     }
 }

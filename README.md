@@ -234,6 +234,7 @@ The defaults suit most apps.
 | `rp_name` | `"Nostr App"` | Shown in the passkey prompt |
 | `ncryptsec_worker_url` | `None` | Worker script for `ncryptsec` decryption. See [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread) |
 | `bunker_perms` | `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"` | NIP-46 permissions asked of the signer when pairing. Drop the two `nip44_*` entries if you never call NIP-44, so a stolen pairing key cannot decrypt. `BunkerSession::connect_with_perms` takes the same list |
+| `strings` | `NostrAuthStrings::default()` | The modal's wording, in English. See [Wording](#wording) |
 
 `NostrAuthModal` also works without the provider. You own `open`, and it returns to its method
 list after a login:
@@ -260,6 +261,31 @@ view! {
 
 Closing the modal (close button, Escape, backdrop, Back, `open` going false, unmount) cancels a
 login in it. A late result never reaches `on_auth`.
+
+### Wording
+
+`NostrAuthStrings` holds every visible string: titles, method names and subtitles, step sentences,
+tips, placeholders, accessible labels, button labels, the busy text and the messages the modal
+writes itself. Replace any of them, for plain words or another language:
+
+```rust
+use leptos_nostr_auth::{NostrAuthConfig, NostrAuthStrings};
+
+let config = NostrAuthConfig {
+    strings: NostrAuthStrings {
+        method_bunker: "Signer app".to_owned(),
+        subtitle_bunker: "Paste the link from your signer app".to_owned(),
+        login_with: "Sign in with {method}".to_owned(),
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+`login_with` takes `{method}`. A sentence that wraps a `<code>` is split in two (`bunker_intro_before`
+and `bunker_intro_after`), so a language that puts the word elsewhere can move the text between
+them. Errors that come from `NostrAuthError` keep their own text. Match the error to word it
+yourself.
 
 ## Passkeys
 
@@ -648,6 +674,8 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 
 ## Upgrading from 0.4
 
+- `NostrAuthConfig` gained `strings`, so struct literals that list every field need
+  `..Default::default()`. The default is the English the modal always showed.
 - Busy buttons are no longer `disabled`: they keep their label, carry `aria-busy="true"`, and the
   busy text is in a `[data-nostr-status]` element beside them. A spinner is `aria-hidden` with no
   `aria-label`, so a selector such as `span[aria-label]` no longer matches it; use
