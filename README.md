@@ -70,7 +70,7 @@ fn Home() -> impl IntoView {
                         }
                     })}
                     <p>{move || auth.restore_error.get().map(|e| format!("Not restored: {e}"))}</p>
-                    <button on:click=move |_| auth.logout.run(())>"Forget saved session"</button>
+                    <button on:click=move |_| auth.forget_saved_session.run(())>"Forget saved session"</button>
                 </Show>
             }
         >
@@ -96,8 +96,46 @@ fn Home() -> impl IntoView {
 | `restore_error` | Why the saved session did not restore. Untrusted display text |
 | `show_login` | Opens the modal, or restores a saved passkey. With a saved ncryptsec it opens a password-only unlock step. Call it from a click handler |
 | `logout` | Logs out, deletes the saved session, closes the modal and ends a bunker session for good |
+| `forget_saved_session` | Deletes only the saved session: no logout, and the modal is untouched. For a "Forget saved session" button that must not end the current login |
+| `retry_restore` | Tries the saved session again now, for a "Retry" beside `restore_error`. Does nothing while logged in or restoring. A saved passkey or ncryptsec still waits for `show_login` |
+| `is_unlocking` | `true` while `unlock` decrypts |
+| `created_identity` | `true` when the last login was a passkey made by "Create new Nostr identity", not a restore. Offer first-run steps, such as a profile or a key backup, when it turns `true` |
+| `login` | `Callback<AuthResult>`: installs a session you built with the public signer types, saves it and closes the modal, as a login in the modal does. See [Your own login UI](#your-own-login-ui) |
 
 The full contracts are on [docs.rs](https://docs.rs/leptos-nostr-auth).
+
+## Your own login UI
+
+An app with its own dialog or design system can skip the modal. Build the session with a signer
+type, such as `PasskeySession::create`, and hand it to `login`:
+
+```rust,no_run
+use leptos::{prelude::*, task::spawn_local};
+use leptos_nostr_auth::{AuthResult, PasskeySession, use_nostr_auth};
+
+#[component]
+fn MyLogin() -> impl IntoView {
+    let auth = use_nostr_auth();
+    view! {
+        <button on:click=move |_| {
+            spawn_local(async move {
+                if let Ok(session) = PasskeySession::authenticate("example.com", None).await {
+                    auth.login.run(AuthResult::Passkey(session));
+                }
+            });
+        }>"Sign in"</button>
+    }
+}
+```
+
+To unlock a saved ncryptsec from your own form, call `auth.unlock(&password).await` while
+`locked_session` is `Some`. It returns `Result<(), NostrAuthError>` and signs in on success. A
+`WrongPassword` keeps the saved session, so the user can try again, and `is_unlocking` is true
+while it decrypts. A logout, a login or `forget_saved_session` during the decrypt ends it with
+`UnlockCancelled`.
+
+`login` ends a restore in flight, saves the session by the same rules as the modal (see
+[Session restore](#session-restore)) and replaces the previous session.
 
 ## Using the session
 
@@ -196,6 +234,7 @@ The defaults suit most apps.
 | `rp_name` | `"Nostr App"` | Shown in the passkey prompt |
 | `ncryptsec_worker_url` | `None` | Worker script for `ncryptsec` decryption. See [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread) |
 | `bunker_perms` | `"sign_event,get_public_key,nip44_encrypt,nip44_decrypt"` | NIP-46 permissions asked of the signer when pairing. Drop the two `nip44_*` entries if you never call NIP-44, so a stolen pairing key cannot decrypt. `BunkerSession::connect_with_perms` takes the same list |
+| `strings` | `NostrAuthStrings::default()` | The modal's wording, in English. See [Wording](#wording) |
 
 `NostrAuthModal` also works without the provider. You own `open`, and it returns to its method
 list after a login:
@@ -222,6 +261,31 @@ view! {
 
 Closing the modal (close button, Escape, backdrop, Back, `open` going false, unmount) cancels a
 login in it. A late result never reaches `on_auth`.
+
+### Wording
+
+`NostrAuthStrings` holds every visible string: titles, method names and subtitles, step sentences,
+tips, placeholders, accessible labels, button labels, the busy text and the messages the modal
+writes itself. Replace any of them, for plain words or another language:
+
+```rust
+use leptos_nostr_auth::{NostrAuthConfig, NostrAuthStrings};
+
+let config = NostrAuthConfig {
+    strings: NostrAuthStrings {
+        method_bunker: "Signer app".to_owned(),
+        subtitle_bunker: "Paste the link from your signer app".to_owned(),
+        login_with: "Sign in with {method}".to_owned(),
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+`login_with` takes `{method}`. A sentence that wraps a `<code>` is split in two (`bunker_intro_before`
+and `bunker_intro_after`), so a language that puts the word elsewhere can move the text between
+them. Errors that come from `NostrAuthError` keep their own text. Match the error to word it
+yourself.
 
 ## Passkeys
 
@@ -400,8 +464,8 @@ What is saved per method, besides the public key:
 | Raw `nsec` | Nothing: not saved at all |
 
 - **A failed restore keeps the session.** The user is logged out, `restore_error` says why, and
-  restore is tried again on the next load. Only `logout`, or a login as a different identity,
-  removes it. So show a "forget saved session" button when `has_saved_session` is true and
+  restore is tried again on the next load. Only `logout`, `forget_saved_session` or a login as a
+  different identity removes it. So show a "forget saved session" button when `has_saved_session` is true and
   `is_authenticated` is false, as in the quick start.
 - **Offer "Unlock" when `locked_session` is `Some`.** Call `show_login` from it, as in the quick
   start, and keep "Forget saved session" beside it in every case. A saved ncryptsec otherwise
@@ -429,7 +493,7 @@ The full rules, per case and across tabs, are on `NostrAuthProvider` on docs.rs.
 Every element has a `data-nostr-*` attribute:
 
 ```css
-[data-nostr-backdrop]        { /* overlay */ }
+[data-nostr-backdrop]        { /* the <dialog>: size it to the viewport, see below */ }
 [data-nostr-modal]           { /* dialog box */ }
 [data-nostr-modal-header]    { /* header row */ }
 [data-nostr-modal-title]     { /* "Connect to Nostr" */ }
@@ -445,17 +509,59 @@ Every element has a `data-nostr-*` attribute:
 [data-nostr-step]            { /* a login step; the value names it: extension, bunker, passkey,
                                  readonly, ncryptsec, ncryptsec-unlock, nsec-warn, nsec */ }
 [data-nostr-busy]            { /* on a step while it waits for a signer, a ceremony or a decrypt */ }
+button[aria-busy="true"]    { /* the button that started the work, still labelled and enabled */ }
 [data-nostr-switch-key]      { /* "Use a different key" on the unlock step */ }
 [data-nostr-tip]             { /* tip */ }
 [data-nostr-info]            { /* note */ }
 [data-nostr-warning]         { /* security warning */ }
 [data-nostr-error]           { /* error message */ }
 [data-nostr-input]           { /* text input */ }
-[data-nostr-spinner]         { /* spinner */ }
+[data-nostr-spinner]         { /* spinner, aria-hidden */ }
+[data-nostr-status]          { /* live region with the busy text; empty when idle */ }
+[data-nostr-cancel]          { /* Cancel on the extension, passkey and bunker waiting steps */ }
 [data-nostr-back]            { /* back button */ }
 [data-nostr-close]           { /* close button */ }
 [data-nostr-auth-prompt]     { /* signer approval prompt, shown even with the modal closed */ }
 [data-nostr-auth-url]        { /* its link */ }
+```
+
+The backdrop is a native modal `<dialog>` opened with `showModal()`. The page behind it is inert,
+Tab stays inside, and focus returns to the element that had it when the modal opens. The browser
+gives a `<dialog>` a box of its own (`margin`, `border`, `max-width`, `max-height`), so size it
+yourself:
+
+```css
+[data-nostr-backdrop] {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%; max-width: none; max-height: none;
+    margin: 0; border: 0; padding: 1rem;
+}
+```
+
+A click that lands on the `<dialog>` itself, outside `[data-nostr-modal]`, counts as a backdrop
+click. Escape is handled by the crate, so `close_on_escape: false` keeps the modal open.
+
+While a step works, its button keeps its label and gets `aria-busy="true"`. It is not `disabled`,
+and a second click does nothing. The busy sentence is in a separate `[data-nostr-status]`
+element with `aria-live="polite"`, which is empty when idle. The extension, passkey and bunker
+waiting steps have a Cancel button, `[data-nostr-cancel]`. Cancel on the extension step returns to
+the method list; on the others it stops the attempt and stays on the step.
+
+The unlock step shows the saved key as an npub. To show a name or a shortened key instead, pass
+`format_key` to `NostrAuthProvider` or `NostrAuthModal`:
+
+```rust,no_run
+# use leptos::prelude::*;
+use leptos_nostr_auth::NostrAuthProvider;
+
+# #[component] fn App() -> impl IntoView {
+view! {
+    <NostrAuthProvider format_key=|key: nostr::key::PublicKey| {
+        let hex = key.to_hex();
+        format!("{}…{}", &hex[..6], &hex[hex.len() - 4..])
+    }>"…"</NostrAuthProvider>
+}
+# }
 ```
 
 ## Raw nsec paste
@@ -568,6 +674,16 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 
 ## Upgrading from 0.4
 
+- `NostrAuthConfig` gained `strings`, so struct literals that list every field need
+  `..Default::default()`. The default is the English the modal always showed.
+- Busy buttons are no longer `disabled`: they keep their label, carry `aria-busy="true"`, and the
+  busy text is in a `[data-nostr-status]` element beside them. A spinner is `aria-hidden` with no
+  `aria-label`, so a selector such as `span[aria-label]` no longer matches it; use
+  `[data-nostr-spinner]`. A `:disabled` style for these buttons now needs `[aria-busy="true"]`.
+- The modal's backdrop is now a `<dialog data-nostr-backdrop>` and `[data-nostr-modal]` is a plain
+  `div` inside it, without `role="dialog"` or `aria-modal`; the `<dialog>` carries the label. A
+  stylesheet that sized the old backdrop `div` needs the resets under [Styling](#styling), and a
+  selector such as `div[data-nostr-backdrop]` or `[role="dialog"]` no longer matches.
 - With `ncryptsec_worker_url` set, a worker that does not start is now
   `NostrAuthError::NcryptsecWorkerFailed` instead of a decrypt on the main thread. Check that the
   URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
