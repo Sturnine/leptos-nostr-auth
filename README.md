@@ -98,6 +98,7 @@ fn Home() -> impl IntoView {
 | `logout` | Logs out, deletes the saved session, closes the modal and ends a bunker session for good |
 | `forget_saved_session` | Deletes only the saved session: no logout, and the modal is untouched. For a "Forget saved session" button that must not end the current login |
 | `retry_restore` | Tries the saved session again now, for a "Retry" beside `restore_error`. Does nothing while logged in or restoring. A saved passkey or ncryptsec still waits for `show_login` |
+| `is_unlocking` | `true` while `unlock` decrypts |
 | `login` | `Callback<AuthResult>`: installs a session you built with the public signer types, saves it and closes the modal, as a login in the modal does. See [Your own login UI](#your-own-login-ui) |
 
 The full contracts are on [docs.rs](https://docs.rs/leptos-nostr-auth).
@@ -125,6 +126,12 @@ fn MyLogin() -> impl IntoView {
     }
 }
 ```
+
+To unlock a saved ncryptsec from your own form, call `auth.unlock(&password).await` while
+`locked_session` is `Some`. It returns `Result<(), NostrAuthError>` and signs in on success. A
+`WrongPassword` keeps the saved session, so the user can try again, and `is_unlocking` is true
+while it decrypts. A logout, a login or `forget_saved_session` during the decrypt ends it with
+`UnlockCancelled`.
 
 `login` ends a restore in flight, saves the session by the same rules as the modal (see
 [Session restore](#session-restore)) and replaces the previous session.

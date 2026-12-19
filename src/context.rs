@@ -6,6 +6,9 @@
     clippy::empty_enums,
     reason = "#[component] derives TypedBuilder, which emits uninhabited marker enums beside the props"
 )]
+use core::cell::RefCell;
+use std::rc::Rc;
+
 use futures::future::{AbortHandle, Abortable};
 use leptos::context::Provider;
 use leptos::prelude::*;
@@ -15,10 +18,12 @@ use leptos_use_window::use_window;
 
 use crate::modal::{Attempt, NostrAuthModal, ProviderLink};
 use crate::platform::{effective_rp_id, page_has_been_active, prompt_allowed};
+use crate::signers::RawKeySession;
 use crate::storage::{
     LoginStorageAction, Restorable, RestorePlan, awaited_session, begin_passkey_restore,
-    initial_restoring, is_logout_storage_event, locked_session_of, login_storage_action,
-    read_session, remove_session, restore_lands, restore_plan, restore_session, write_session,
+    check_unlocked, initial_restoring, is_logout_storage_event, is_stored_ncryptsec,
+    locked_session_of, login_storage_action, ncryptsec_restore_target, read_session,
+    remove_session, restore_lands, restore_plan, restore_session, write_session,
 };
 use crate::types::{
     AuthResult, LockedSession, NostrAuthConfig, NostrAuthError, PersistedSession, npub_or_hex,
@@ -112,6 +117,117 @@ pub struct NostrAuthContext {
     /// restores again, clearing `restore_error` first. A saved passkey or ncryptsec still waits for
     /// `show_login`, and the error that says it can never open comes back at once.
     pub retry_restore: Callback<()>,
+    /// `true` while [`unlock`](Self::unlock) decrypts. The modal's own unlock step does not set it.
+    pub is_unlocking: Signal<bool>,
+    unlock_link: UnlockLink,
+}
+
+#[derive(Clone, Copy)]
+struct UnlockLink {
+    cfg: StoredValue<NostrAuthConfig>,
+    saved: ReadSignal<Option<PersistedSession>>,
+    attempt: Attempt,
+    set_unlocking: WriteSignal<bool>,
+    // Not `login`: that cancels the unlock this call is running inside.
+    install: Callback<AuthResult>,
+    report: Callback<NostrAuthError>,
+}
+
+struct ClearOnDrop(WriteSignal<bool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.try_set(false);
+    }
+}
+
+impl NostrAuthContext {
+    /// Unlock the saved ncryptsec with its password and log in, for a host's own unlock form.
+    /// `locked_session` is `Some` when there is one to unlock.
+    ///
+    /// The decrypt takes up to a minute, off the main thread when
+    /// [`NostrAuthConfig::ncryptsec_worker_url`] is set. Zeroize the password yourself afterwards.
+    ///
+    /// # Errors
+    /// - [`NostrAuthError::UnlockInProgress`] while another `unlock` runs.
+    /// - [`NostrAuthError::RestoreMethodNotAllowed`] when `allowed_methods` lacks the encrypted key.
+    /// - [`NostrAuthError::InvalidNcryptsec`] when no usable ncryptsec is saved, or the saved value
+    ///   cannot be opened by any password. For the second case `restore_error` is set too, as in the
+    ///   modal.
+    /// - [`NostrAuthError::WrongPassword`] for a wrong password. The saved session is kept.
+    /// - [`NostrAuthError::UnlockCancelled`] when a logout, a login, `forget_saved_session` or another
+    ///   tab's removal of the saved session ended it first.
+    /// - A worker error such as [`NostrAuthError::NcryptsecWorkerFailed`].
+    pub async fn unlock(&self, password: &str) -> Result<(), NostrAuthError> {
+        let UnlockLink {
+            cfg,
+            saved,
+            attempt,
+            set_unlocking,
+            install,
+            report,
+        } = self.unlock_link;
+        if self.is_unlocking.get_untracked() {
+            return Err(NostrAuthError::UnlockInProgress);
+        }
+        let (public_key, ncryptsec, worker_url) = {
+            let plan = saved.with_untracked(|s| {
+                cfg.with_value(|c| restore_plan(c.persist_session, s.as_ref(), &c.allowed_methods))
+            });
+            if plan == RestorePlan::NotAllowed {
+                return Err(NostrAuthError::RestoreMethodNotAllowed);
+            }
+            let (public_key, ncryptsec) = saved.with_untracked(|s| {
+                let s = s.as_ref().filter(|_| plan == RestorePlan::AwaitPassword);
+                let s = s.ok_or_else(|| {
+                    NostrAuthError::InvalidNcryptsec("no ncryptsec stored".into())
+                })?;
+                ncryptsec_restore_target(s).map(|(key, nc)| (key, nc.to_owned()))
+            })?;
+            (
+                public_key,
+                ncryptsec,
+                cfg.with_value(|c| c.ncryptsec_worker_url.clone()),
+            )
+        };
+
+        set_unlocking.set(true);
+        let _clear = ClearOnDrop(set_unlocking);
+        let outcome = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&outcome);
+        attempt
+            .wrap(async move {
+                let opened = RawKeySession::from_ncryptsec_off_thread(
+                    &ncryptsec,
+                    password,
+                    worker_url.as_deref(),
+                )
+                .await
+                .and_then(|session| check_unlocked(&public_key, session));
+                let result = match opened {
+                    Ok(session) => {
+                        install.run(AuthResult::Ncryptsec(session));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if matches!(e, NostrAuthError::InvalidNcryptsec(_))
+                            && saved.with_untracked(|s| {
+                                is_stored_ncryptsec(s.as_ref(), &public_key, &ncryptsec)
+                            })
+                        {
+                            report.run(e.clone());
+                        }
+                        Err(e)
+                    }
+                };
+                *slot.borrow_mut() = Some(result);
+            })
+            .await;
+        outcome
+            .borrow_mut()
+            .take()
+            .unwrap_or(Err(NostrAuthError::UnlockCancelled))
+    }
 }
 
 fn replace_auth(
@@ -286,6 +402,8 @@ pub fn NostrAuthProvider(
     let (restore_error, set_restore_error) = signal(None::<NostrAuthError>);
 
     let attempt = Attempt::new();
+    let unlock_attempt = Attempt::new();
+    let (unlocking, set_unlocking) = signal(false);
     let restore_handle = StoredValue::new(None::<AbortHandle>);
 
     on_cleanup(move || {
@@ -338,6 +456,7 @@ pub fn NostrAuthProvider(
             if attempt.cancel() {
                 set_show_modal.set(false);
             }
+            unlock_attempt.cancel();
             cancel_restore();
             replace_auth(auth, set_auth, None);
         }
@@ -494,6 +613,7 @@ pub fn NostrAuthProvider(
 
     let forget_saved_session = Callback::new(move |(): ()| {
         debug!("forgetting the saved session");
+        unlock_attempt.cancel();
         delete_stored_session();
         cancel_restore();
     });
@@ -501,13 +621,14 @@ pub fn NostrAuthProvider(
     let logout = Callback::new(move |(): ()| {
         debug!("logout");
         attempt.cancel();
+        unlock_attempt.cancel();
         set_show_modal.set(false);
         cancel_restore();
         delete_stored_session();
         replace_auth(auth, set_auth, None);
     });
 
-    let login = Callback::new(move |result: AuthResult| {
+    let install = Callback::new(move |result: AuthResult| {
         debug!(
             method = result.method_name(),
             pubkey = %result.public_key(),
@@ -544,6 +665,15 @@ pub fn NostrAuthProvider(
         set_show_modal.set(false);
     });
 
+    let login = Callback::new(move |result: AuthResult| {
+        unlock_attempt.cancel();
+        install.run(result);
+    });
+
+    let report_error = Callback::new(move |error: NostrAuthError| {
+        set_restore_error.set(Some(error));
+    });
+
     provide_context(NostrAuthContext {
         auth: auth.into(),
         public_key,
@@ -558,15 +688,20 @@ pub fn NostrAuthProvider(
         login,
         forget_saved_session,
         retry_restore,
+        is_unlocking: unlocking.into(),
+        unlock_link: UnlockLink {
+            cfg,
+            saved: stored_session,
+            attempt: unlock_attempt,
+            set_unlocking,
+            install,
+            report: report_error,
+        },
     });
 
     let on_close_callback = Callback::new(move |(): ()| {
         debug!("login modal closed");
         set_show_modal.set(false);
-    });
-
-    let report_error = Callback::new(move |error: NostrAuthError| {
-        set_restore_error.set(Some(error));
     });
 
     let link = ProviderLink {
@@ -723,6 +858,19 @@ mod headless {
             ctx.retry_restore.run(());
             assert!(ctx.is_authenticated.get_untracked());
             assert!(!ctx.is_restoring.get_untracked());
+        });
+    }
+
+    #[test]
+    fn unlock_without_a_saved_ncryptsec_fails_at_once() {
+        let (owner, ctx) = mounted();
+        owner.with(|| {
+            let done = crate::storage::tests::first_poll(ctx.unlock("pw"));
+            assert!(matches!(
+                done,
+                Some(Err(NostrAuthError::InvalidNcryptsec(_)))
+            ));
+            assert!(!ctx.is_unlocking.get_untracked());
         });
     }
 

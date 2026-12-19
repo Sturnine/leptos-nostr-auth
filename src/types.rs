@@ -607,6 +607,13 @@ pub enum NostrAuthError {
         "Decrypting stopped before it finished, most likely for lack of memory. Close other tabs and try again, or use another login method."
     )]
     NcryptsecDecryptAborted,
+    /// `NostrAuthContext::unlock` was called while another unlock was still decrypting.
+    #[error("An unlock is already running")]
+    UnlockInProgress,
+    /// `NostrAuthContext::unlock` was ended by a logout, a login or the saved session's removal
+    /// in another tab.
+    #[error("The unlock was cancelled")]
+    UnlockCancelled,
     /// The supplied secret key string was invalid.
     #[error("Invalid secret key: {0}")]
     InvalidSecretKey(String),

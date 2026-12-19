@@ -86,7 +86,7 @@ impl Attempt {
         running
     }
 
-    fn wrap(self, body: impl Future<Output = ()>) -> impl Future<Output = ()> {
+    pub(crate) fn wrap(self, body: impl Future<Output = ()>) -> impl Future<Output = ()> {
         let (handle, registration) = AbortHandle::new_pair();
         let _ = self.0.try_set_value(Some(handle));
         async move {
