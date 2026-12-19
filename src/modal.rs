@@ -27,7 +27,8 @@ use std::sync::Arc;
 
 use crate::storage::{check_unlocked, is_stored_ncryptsec, ncryptsec_restore_target};
 use crate::types::{
-    AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, PersistedSession,
+    AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, NostrAuthStrings,
+    PersistedSession,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,19 +47,41 @@ enum ModalStep {
 }
 
 impl ModalStep {
-    const fn title(&self) -> &'static str {
+    fn title(&self, t: &NostrAuthStrings) -> String {
         match self {
-            Self::MethodSelect => "Connect to Nostr",
-            Self::Extension => "Browser Extension",
-            Self::Bunker => "Nostr Connect",
-            Self::Passkey => "Passkey",
-            Self::ReadOnly => "Read-Only Access",
-            Self::Ncryptsec => "Encrypted Key",
-            Self::NcryptsecUnlock => "Unlock your key",
+            Self::MethodSelect => &t.title_method_select,
+            Self::Extension => &t.title_extension,
+            Self::Bunker => &t.title_bunker,
+            Self::Passkey => &t.title_passkey,
+            Self::ReadOnly => &t.title_read_only,
+            Self::Ncryptsec => &t.title_ncryptsec,
+            Self::NcryptsecUnlock => &t.title_unlock,
             #[cfg(feature = "insecure_nsec_input")]
-            Self::RawNsecWarn | Self::RawNsec => "Secret Key",
+            Self::RawNsecWarn | Self::RawNsec => &t.title_secret_key,
         }
+        .clone()
     }
+}
+
+/// The modal's wording, shared with every step through context.
+#[derive(Clone, Copy)]
+struct Text(StoredValue<NostrAuthStrings>);
+
+impl Text {
+    fn with<R>(self, f: impl FnOnce(&NostrAuthStrings) -> R) -> R {
+        self.0.with_value(f)
+    }
+}
+
+/// Steps rendered without the modal around them get the English defaults.
+fn text() -> Text {
+    use_context::<Text>().unwrap_or_else(|| Text(StoredValue::new(NostrAuthStrings::default())))
+}
+
+macro_rules! txt {
+    ($text:expr, $field:ident) => {
+        $text.with(|t| t.$field.clone())
+    };
 }
 
 #[derive(Clone, PartialEq)]
@@ -296,6 +319,8 @@ pub fn NostrAuthModal(
     format_key: Option<Callback<PublicKey, String>>,
 ) -> impl IntoView {
     let config = StoredValue::new(config.unwrap_or_default());
+    let t = Text(StoredValue::new(config.with_value(|c| c.strings.clone())));
+    provide_context(t);
 
     register_auth_presenter();
     on_cleanup(unregister_auth_presenter);
@@ -409,7 +434,7 @@ pub fn NostrAuthModal(
         <Portal>
             <Show when=move || open.get()>
                 <ModalDialog
-                    label="Connect to Nostr"
+                    label=txt!(t, title_method_select)
                     labelled_by=MODAL_TITLE_ID
                     on_backdrop=move |()| {
                         if config.get_value().close_on_backdrop_click {
@@ -511,7 +536,7 @@ pub fn NostrAuthModal(
             // Approval links arrive at signing and restore too, while the modal is closed
             <Show when=move || !open.get() && current_auth_url().is_some()>
                 <ModalDialog
-                    label="Approve a pending request"
+                    label=txt!(t, approval_dialog_label)
                     on_backdrop=move |()| {
                         if config.get_value().close_on_backdrop_click {
                             dismiss_auth_prompt();
@@ -520,11 +545,11 @@ pub fn NostrAuthModal(
                 >
                         <AuthUrlPrompt />
                         <button
-                            aria-label="Dismiss approval link"
+                            aria-label=txt!(t, dismiss_label)
                             data-nostr-close=""
                             on:click=move |_| dismiss_auth_prompt()
                         >
-                            "Dismiss"
+                            {txt!(t, dismiss)}
                         </button>
                 </ModalDialog>
             </Show>
@@ -539,7 +564,7 @@ const MODAL_TITLE_ID: &str = "nostr-auth-modal-title";
 /// a click outside the box.
 #[component]
 fn ModalDialog(
-    label: &'static str,
+    #[prop(into)] label: String,
     #[prop(optional)] labelled_by: Option<&'static str>,
     #[prop(into)] on_backdrop: Callback<()>,
     children: Children,
@@ -657,6 +682,7 @@ fn arm_if_current(generation: StoredValue<u32>, mine: u32, set_armed: WriteSigna
 /// a hostile signer can send a phishing link.
 #[component]
 fn AuthUrlPrompt() -> impl IntoView {
+    let t = text();
     let shown_at = StoredValue::new(f64::INFINITY);
     let (armed, set_armed) = signal(false);
     let generation = StoredValue::new(0_u32);
@@ -678,8 +704,8 @@ fn AuthUrlPrompt() -> impl IntoView {
             let shown = url.clone();
             view! {
                 <div data-nostr-auth-prompt="">
-                    <p>"Your remote signer asks you to approve a pending request"</p>
-                    {host.map(|host| view! { <p>"Approve at " <strong>{host}</strong></p> })}
+                    <p>{txt!(t, approval_prompt)}</p>
+                    {host.map(|host| view! { <p>{txt!(t, approval_at)} <strong>{host}</strong></p> })}
                     <a
                         href=move || approval_href(armed.get(), &shown)
                         on:click=move |e| {
@@ -705,6 +731,7 @@ fn ModalHeader(
     on_back: Callback<()>,
     on_close: impl Fn() + 'static,
 ) -> impl IntoView {
+    let t = text();
     let show_back = move || step.get() != ModalStep::MethodSelect;
 
     view! {
@@ -714,7 +741,7 @@ fn ModalHeader(
             <div>
                 <Show when=show_back>
                     <button
-                        aria-label="Back to login methods"
+                        aria-label=txt!(t, back_label)
                         data-nostr-back=""
                         on:click=move |_| on_back.run(())
                     >
@@ -727,11 +754,11 @@ fn ModalHeader(
                     id=MODAL_TITLE_ID
                     data-nostr-modal-title=""
                 >
-                    {move || step.get().title()}
+                    {move || t.with(|t| step.get().title(t))}
                 </h2>
             </div>
             <button
-                aria-label="Close login modal"
+                aria-label=txt!(t, close_label)
                 data-nostr-close=""
                 on:click=move |_| on_close()
             >
@@ -750,6 +777,7 @@ fn StepMethodSelect(
     set_step: WriteSignal<ModalStep>,
     locked: Signal<Option<LockedSession>>,
 ) -> impl IntoView {
+    let t = text();
     let methods = config.allowed_methods;
     let has = |m: &LoginMethod| methods.contains(m);
 
@@ -764,13 +792,13 @@ fn StepMethodSelect(
         view! {
             <details data-nostr-advanced="">
                 <summary>
-                    "Advanced"
+                    {txt!(t, advanced)}
                 </summary>
                 <div>
                     <MethodButton
                         icon=icon_warning
-                        title="Secret Key"
-                        subtitle="⚠️ Paste nsec — not recommended for web use"
+                        title=txt!(t, method_secret_key)
+                        subtitle=txt!(t, subtitle_secret_key)
                         on_click=move || set_step.set(ModalStep::RawNsecWarn)
                     />
                 </div>
@@ -788,9 +816,9 @@ fn StepMethodSelect(
             <Show when=move || matches!(platform.get().os, Os::Apple) && show_passkey()>
                 <MethodButton
                     icon=icon_passkey
-                    title="Passkey"
-                    subtitle="Face ID, Touch ID or a security key"
-                    badge=Some("Recommended")
+                    title=txt!(t, method_passkey)
+                    subtitle=txt!(t, subtitle_passkey_apple)
+                    badge=Some(txt!(t, recommended))
                     on_click=move || set_step.set(ModalStep::Passkey)
                 />
             </Show>
@@ -798,10 +826,10 @@ fn StepMethodSelect(
             <Show when=move || platform.get().has_nostr_extension && extension_allowed>
                 <MethodButton
                     icon=icon_extension
-                    title="Browser Extension"
-                    subtitle="Alby, nos2x, Nostr KeyX, and more"
+                    title=txt!(t, method_extension)
+                    subtitle=txt!(t, subtitle_extension)
                     badge=Signal::derive(move || {
-                        (!matches!(platform.get().os, Os::Apple)).then_some("Recommended")
+                        (!matches!(platform.get().os, Os::Apple)).then(|| txt!(t, recommended))
                     })
                     on_click=move || set_step.set(ModalStep::Extension)
                 />
@@ -810,8 +838,8 @@ fn StepMethodSelect(
             <Show when=move || show_bunker>
                 <MethodButton
                     icon=icon_bunker
-                    title="Nostr Connect"
-                    subtitle="Paste a bunker:// URI from nsecBunker or Amber"
+                    title=txt!(t, method_bunker)
+                    subtitle=txt!(t, subtitle_bunker)
                     on_click=move || set_step.set(ModalStep::Bunker)
                 />
             </Show>
@@ -819,23 +847,23 @@ fn StepMethodSelect(
             <Show when=move || !matches!(platform.get().os, Os::Apple) && show_passkey()>
                 <MethodButton
                     icon=icon_passkey
-                    title="Passkey"
-                    subtitle="Windows Hello · Android biometric"
+                    title=txt!(t, method_passkey)
+                    subtitle=txt!(t, subtitle_passkey_other)
                     on_click=move || set_step.set(ModalStep::Passkey)
                 />
             </Show>
 
             <Show when=move || show_more>
                 <div data-nostr-divider="">
-                    "More options"
+                    {txt!(t, more_options)}
                 </div>
             </Show>
 
             <Show when=move || show_ncryptsec>
                 <MethodButton
                     icon=icon_ncryptsec
-                    title="Encrypted Key"
-                    subtitle="Decrypt an ncryptsec1... key with your password"
+                    title=txt!(t, method_ncryptsec)
+                    subtitle=txt!(t, subtitle_ncryptsec)
                     on_click=move || {
                         set_step.set(
                             locked
@@ -849,8 +877,8 @@ fn StepMethodSelect(
             <Show when=move || show_readonly>
                 <MethodButton
                     icon=icon_read_only
-                    title="Read-Only"
-                    subtitle="Paste an npub — browse without posting"
+                    title=txt!(t, method_read_only)
+                    subtitle=txt!(t, subtitle_read_only)
                     on_click=move || set_step.set(ModalStep::ReadOnly)
                 />
             </Show>
@@ -863,15 +891,16 @@ fn StepMethodSelect(
 #[component]
 fn MethodButton(
     icon: impl IntoView + 'static,
-    title: &'static str,
-    subtitle: &'static str,
-    #[prop(optional, into)] badge: MaybeProp<&'static str>,
+    title: String,
+    subtitle: String,
+    #[prop(optional, into)] badge: MaybeProp<String>,
     on_click: impl Fn() + 'static,
 ) -> impl IntoView {
+    let label = text().with(|t| t.login_with.replace("{method}", &title));
     view! {
         <button
             data-nostr-method=""
-            aria-label=format!("Login with {title}")
+            aria-label=label
             on:click=move |_| on_click()
         >
             <span data-nostr-method-icon="">
@@ -930,6 +959,7 @@ fn StepExtension(
     set_error: WriteSignal<Option<String>>,
     on_back: Callback<()>,
 ) -> impl IntoView {
+    let t = text();
     let (loading, set_loading) = signal(false);
 
     let login = move || {
@@ -958,12 +988,12 @@ fn StepExtension(
             <Show when=move || loading.get()>
                 <span aria-hidden="true" data-nostr-spinner="" />
             </Show>
-            <Status text=move || loading.get().then_some("Waiting for extension approval…") />
+            <Status text=move || loading.get().then(|| txt!(t, waiting_extension)) />
             <Show
                 when=move || loading.get()
                 fallback=move || view! {
-                    <button on:click=move |_| login()>"Try again"</button>
-                    <button on:click=move |_| on_back.run(())>"Choose a different method"</button>
+                    <button on:click=move |_| login()>{txt!(t, try_again)}</button>
+                    <button on:click=move |_| on_back.run(())>{txt!(t, choose_another_method)}</button>
                 }
             >
                 <button
@@ -973,7 +1003,7 @@ fn StepExtension(
                         focus_after_render("[data-nostr-method]");
                     }
                 >
-                    "Cancel"
+                    {txt!(t, cancel)}
                 </button>
             </Show>
         </div>
@@ -988,6 +1018,7 @@ fn StepBunker(
     platform: ReadSignal<Platform>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
+    let t = text();
     let uri = NodeRef::<Input>::new();
     let (loading, set_loading) = signal(false);
     let timeout = config.bunker_timeout_secs;
@@ -999,7 +1030,7 @@ fn StepBunker(
         }
         let uri_val = Zeroizing::new(typed(uri).trim().to_owned());
         if uri_val.is_empty() {
-            set_error.set(Some("Please paste a bunker:// URI.".into()));
+            set_error.set(Some(txt!(t, bunker_empty_error)));
             return;
         }
         set_error.set(None);
@@ -1028,34 +1059,34 @@ fn StepBunker(
     view! {
         <div data-nostr-step="bunker" data-nostr-busy=move || loading.get().then_some("")>
             <p>
-                "Paste a "
+                {txt!(t, bunker_intro_before)}
                 <code>
                     "bunker://"
                 </code>
-                " URI from nsecBunker, Amber, or any NIP-46 signer."
+                {txt!(t, bunker_intro_after)}
             </p>
 
             <div
                 data-nostr-tip=""
             >
-                "A bunker URI can hold a one-time secret, so keep it off shared screens. If a retry fails, the secret may be used up: get a new URI from your signer."
+                {txt!(t, bunker_tip)}
             </div>
 
             <Show when=move || matches!(platform.get().os, Os::Android)>
                 <div
                     data-nostr-tip=""
                 >
-                    "Using Amber? Open Amber → Settings → Enable NIP-46 Bunker → copy the URI here."
+                    {txt!(t, amber_tip)}
                 </div>
             </Show>
 
             <input
                 type="text"
-                placeholder="bunker://..."
+                placeholder=txt!(t, bunker_placeholder)
                 autocomplete="off"
                 spellcheck="false"
                 data-nostr-input="bunker-uri"
-                aria-label="Bunker URI"
+                aria-label=txt!(t, bunker_input_label)
                 node_ref=uri
                 on:keydown={
                     move |e: web_sys::KeyboardEvent| {
@@ -1066,8 +1097,8 @@ fn StepBunker(
 
             <SubmitButton
                 loading=loading.into()
-                idle="Connect"
-                busy="Connecting…"
+                idle=txt!(t, connect)
+                busy=txt!(t, connecting)
                 on_click=connect
             />
             <Show when=move || loading.get()>
@@ -1079,7 +1110,7 @@ fn StepBunker(
                         focus_after_render("[data-nostr-input=\"bunker-uri\"]");
                     }
                 >
-                    "Cancel"
+                    {txt!(t, cancel)}
                 </button>
             </Show>
         </div>
@@ -1093,6 +1124,7 @@ fn StepPasskey(
     set_error: WriteSignal<Option<String>>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
+    let t = text();
     let (sub_step, set_sub_step) = signal(PasskeySubStep::Choose);
     let rp_id = StoredValue::new(config.rp_id);
     let rp_name = StoredValue::new(config.rp_name);
@@ -1138,13 +1170,13 @@ fn StepPasskey(
         >
             <Show when=move || orphan.get()>
                 <div data-nostr-info="">
-                    "A passkey may have been saved anyway. Remove the 'nostr' passkey from your password manager or device before trying again."
+                    {txt!(t, passkey_orphan)}
                 </div>
             </Show>
             <Status
                 text=move || {
                     (sub_step.get() == PasskeySubStep::Loading)
-                        .then_some("Complete the biometric prompt…")
+                        .then(|| txt!(t, passkey_waiting))
                 }
             />
             <Show when=move || sub_step.get() == PasskeySubStep::Choose fallback=move || view! {
@@ -1157,12 +1189,11 @@ fn StepPasskey(
                         focus_after_render("[data-nostr-step=\"passkey\"] button");
                     }
                 >
-                    "Cancel"
+                    {txt!(t, cancel)}
                 </button>
             }>
                 <p>
-                    "Your Nostr identity is derived from your passkey using a deterministic algorithm.
-                    A synced passkey gives the same Nostr key on your devices wherever this library runs with the same RP ID."
+                    {txt!(t, passkey_intro)}
                 </p>
 
                 <button
@@ -1173,7 +1204,7 @@ fn StepPasskey(
                         await_ceremony(begun, true);
                     }
                 >
-                    "Create new Nostr identity"
+                    {txt!(t, passkey_create)}
                 </button>
 
                 <button
@@ -1182,7 +1213,7 @@ fn StepPasskey(
                         await_ceremony(PasskeySession::begin_authenticate(&rp, None), false);
                     }
                 >
-                    "I already have a Nostr passkey — restore it"
+                    {txt!(t, passkey_restore)}
                 </button>
             </Show>
         </div>
@@ -1194,6 +1225,7 @@ fn StepReadOnly(
     on_auth: Callback<AuthResult>,
     set_error: WriteSignal<Option<String>>,
 ) -> impl IntoView {
+    let t = text();
     let input = NodeRef::<Input>::new();
 
     let submit = move || {
@@ -1212,22 +1244,22 @@ fn StepReadOnly(
             <div
                 data-nostr-info=""
             >
-                "Read-only mode — you can browse but cannot post or send messages."
+                {txt!(t, read_only_info)}
             </div>
 
             <div
                 data-nostr-warning=""
             >
-                "Never paste a secret key here. Only a public key belongs in this field. Anything rejected is cleared from this field."
+                {txt!(t, read_only_warning)}
             </div>
 
             <input
                 type="text"
-                placeholder="npub1... or nprofile1..."
+                placeholder=txt!(t, read_only_placeholder)
                 autocomplete="off"
                 spellcheck="false"
                 data-nostr-input="pubkey"
-                aria-label="Public key (npub or nprofile)"
+                aria-label=txt!(t, read_only_input_label)
                 node_ref=input
                 on:keydown=move |e: web_sys::KeyboardEvent| {
                     if enter_submits(&e.key(), e.is_composing(), e.key_code()) { submit(); }
@@ -1237,7 +1269,7 @@ fn StepReadOnly(
             <button
                 on:click=move |_| submit()
             >
-                "Browse read-only"
+                {txt!(t, read_only_submit)}
             </button>
         </div>
     }
@@ -1248,11 +1280,9 @@ const fn clears_ncryptsec(e: &NostrAuthError) -> bool {
     matches!(e, NostrAuthError::InvalidNcryptsec(_))
 }
 
-const BUSY_COPY: &str = "Unlocking your key, this can take up to a minute";
-
 /// A live region that stays mounted, so a screen reader announces text that appears in it.
 #[component]
-fn Status(#[prop(into)] text: Signal<Option<&'static str>>) -> impl IntoView {
+fn Status(#[prop(into)] text: Signal<Option<String>>) -> impl IntoView {
     view! {
         <p aria-live="polite" data-nostr-status="">
             {move || text.get()}
@@ -1263,8 +1293,8 @@ fn Status(#[prop(into)] text: Signal<Option<&'static str>>) -> impl IntoView {
 #[component]
 fn SubmitButton(
     loading: Signal<bool>,
-    idle: &'static str,
-    busy: &'static str,
+    #[prop(into)] idle: String,
+    #[prop(into)] busy: String,
     on_click: impl Fn() + 'static,
 ) -> impl IntoView {
     view! {
@@ -1277,20 +1307,21 @@ fn SubmitButton(
             </Show>
             {idle}
         </button>
-        <Status text=move || loading.get().then_some(busy) />
+        <Status text=move || loading.get().then(|| busy.clone()) />
     }
 }
 
 #[component]
 fn PasswordInput(password: NodeRef<Input>, on_submit: impl Fn() + 'static) -> impl IntoView {
+    let t = text();
     view! {
         <input
             type="password"
-            placeholder="Password"
+            placeholder=txt!(t, password_placeholder)
             autocomplete="current-password"
             spellcheck="false"
             data-nostr-input="ncryptsec-password"
-            aria-label="ncryptsec decryption password"
+            aria-label=txt!(t, password_input_label)
             node_ref=password
             on:keydown=move |e: web_sys::KeyboardEvent| {
                 if enter_submits(&e.key(), e.is_composing(), e.key_code()) { on_submit(); }
@@ -1309,6 +1340,7 @@ struct DecryptForm {
     password: NodeRef<Input>,
     loading: ReadSignal<bool>,
     set_loading: WriteSignal<bool>,
+    text: Text,
 }
 
 impl DecryptForm {
@@ -1327,6 +1359,7 @@ impl DecryptForm {
             password: NodeRef::new(),
             loading,
             set_loading,
+            text: text(),
         }
     }
 
@@ -1345,11 +1378,12 @@ impl DecryptForm {
             worker_url,
             password,
             set_loading,
+            text,
             ..
         } = self;
         let password = take_typed(password);
         if password.is_empty() {
-            set_error.set(Some("Please enter your password.".into()));
+            set_error.set(Some(txt!(text, password_empty_error)));
             return;
         }
         set_error.set(None);
@@ -1394,6 +1428,7 @@ fn StepNcryptsec(
     set_error: WriteSignal<Option<String>>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
+    let t = text();
     let ncryptsec = NodeRef::<Input>::new();
     let form = DecryptForm::new(attempt, on_auth, set_error, config);
 
@@ -1403,7 +1438,7 @@ fn StepNcryptsec(
         }
         let nc = Zeroizing::new(typed(ncryptsec).trim().to_owned());
         if nc.is_empty() {
-            set_error.set(Some("Please paste your ncryptsec1... key.".into()));
+            set_error.set(Some(txt!(t, ncryptsec_empty_error)));
             return;
         }
         form.submit(nc, None, move |e| {
@@ -1416,20 +1451,20 @@ fn StepNcryptsec(
     view! {
         <div data-nostr-step="ncryptsec" data-nostr-busy=move || form.loading.get().then_some("")>
             <p>
-                "Paste your "
+                {txt!(t, ncryptsec_intro_before)}
                 <code>
                     "ncryptsec1..."
                 </code>
-                " encrypted key and enter your password to decrypt it. A value no password can open is cleared from this field."
+                {txt!(t, ncryptsec_intro_after)}
             </p>
 
             <input
                 type="text"
-                placeholder="ncryptsec1..."
+                placeholder=txt!(t, ncryptsec_placeholder)
                 autocomplete="off"
                 spellcheck="false"
                 data-nostr-input="ncryptsec"
-                aria-label="ncryptsec encrypted key"
+                aria-label=txt!(t, ncryptsec_input_label)
                 node_ref=ncryptsec
             />
 
@@ -1440,8 +1475,8 @@ fn StepNcryptsec(
 
             <SubmitButton
                 loading=form.loading.into()
-                idle="Decrypt and sign in"
-                busy=BUSY_COPY
+                idle=txt!(t, decrypt)
+                busy=txt!(t, unlocking)
                 on_click=decrypt
             />
         </div>
@@ -1460,8 +1495,7 @@ fn StepNcryptsecUnlock(
     format_key: Option<Callback<PublicKey, String>>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
-    const KEY_CHANGED: &str = "Your saved key has changed. Paste your ncryptsec1... key.";
-
+    let t = text();
     let form = DecryptForm::new(attempt, on_auth, set_error, config);
     let who = move || {
         locked.with(|locked| {
@@ -1488,7 +1522,7 @@ fn StepNcryptsecUnlock(
             Some((public_key, Arc::<str>::from(ncryptsec)))
         });
         let Some((public_key, ncryptsec)) = target else {
-            to_full_step(Some(KEY_CHANGED));
+            to_full_step(Some(&txt!(t, saved_key_changed)));
             return;
         };
         let submitted = Arc::clone(&ncryptsec);
@@ -1500,7 +1534,7 @@ fn StepNcryptsecUnlock(
                     let _ = report.try_run(e.clone());
                     to_full_step(Some(&e.to_string()));
                 } else {
-                    to_full_step(Some(KEY_CHANGED));
+                    to_full_step(Some(&txt!(t, saved_key_changed)));
                 }
             }
         });
@@ -1510,8 +1544,12 @@ fn StepNcryptsecUnlock(
         <div data-nostr-step="ncryptsec-unlock" data-nostr-busy=move || form.loading.get().then_some("")>
             <p>
                 {move || who().map_or_else(
-                    || "Enter the password for your saved key.".into_any(),
-                    |npub| view! { "Enter the password for " <code>{npub}</code> }.into_any(),
+                    || txt!(t, unlock_prompt_anonymous).into_any(),
+                    |npub| view! {
+                        {txt!(t, unlock_prompt_before)}
+                        <code>{npub}</code>
+                        {txt!(t, unlock_prompt_after)}
+                    }.into_any(),
                 )}
             </p>
 
@@ -1522,8 +1560,8 @@ fn StepNcryptsecUnlock(
 
             <SubmitButton
                 loading=form.loading.into()
-                idle="Unlock"
-                busy=BUSY_COPY
+                idle=txt!(t, unlock)
+                busy=txt!(t, unlocking)
                 on_click=unlock
             />
 
@@ -1531,7 +1569,7 @@ fn StepNcryptsecUnlock(
                 data-nostr-switch-key=""
                 on:click=move |_| to_full_step(None)
             >
-                "Use a different key"
+                {txt!(t, use_different_key)}
             </button>
         </div>
     }
@@ -1540,6 +1578,7 @@ fn StepNcryptsecUnlock(
 #[cfg(feature = "insecure_nsec_input")]
 #[component]
 fn StepRawNsecWarn(set_step: WriteSignal<ModalStep>) -> impl IntoView {
+    let t = text();
     view! {
         <div data-nostr-step="nsec-warn">
             <div
@@ -1547,21 +1586,21 @@ fn StepRawNsecWarn(set_step: WriteSignal<ModalStep>) -> impl IntoView {
                 data-nostr-warning=""
             >
                 <p>
-                    "⚠️ This is not recommended"
+                    {txt!(t, nsec_warn_heading)}
                 </p>
                 <ul>
-                    <li>"Any malicious script on this page can steal your key"</li>
-                    <li>"Your clipboard may be monitored"</li>
-                    <li>"Use a browser extension or passkey instead"</li>
+                    <li>{txt!(t, nsec_risk_script)}</li>
+                    <li>{txt!(t, nsec_risk_clipboard)}</li>
+                    <li>{txt!(t, nsec_risk_alternative)}</li>
                 </ul>
             </div>
             <p>
-                "If you understand the risks and still want to proceed, tap below."
+                {txt!(t, nsec_warn_proceed)}
             </p>
             <button
                 on:click=move |_| set_step.set(ModalStep::RawNsec)
             >
-                "I understand the risks — continue"
+                {txt!(t, nsec_continue)}
             </button>
         </div>
     }
@@ -1573,6 +1612,7 @@ fn StepRawNsec(
     on_auth: Callback<AuthResult>,
     set_error: WriteSignal<Option<String>>,
 ) -> impl IntoView {
+    let t = text();
     let nsec = NodeRef::<Input>::new();
 
     let import = move || {
@@ -1592,9 +1632,9 @@ fn StepRawNsec(
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="nsec1... or 64-char hex"
+                placeholder=txt!(t, nsec_placeholder)
                 data-nostr-input="nsec"
-                aria-label="Secret key (nsec or hex)"
+                aria-label=txt!(t, nsec_input_label)
                 node_ref=nsec
                 on:keydown=move |e: web_sys::KeyboardEvent| {
                     if enter_submits(&e.key(), e.is_composing(), e.key_code()) { import(); }
@@ -1603,7 +1643,7 @@ fn StepRawNsec(
             <button
                 on:click=move |_| import()
             >
-                "Import secret key"
+                {txt!(t, nsec_import)}
             </button>
         </div>
     }
@@ -1616,6 +1656,8 @@ mod tests {
     use crate::storage::tests::first_poll;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    const BUSY_COPY: &str = "Unlocking your key, this can take up to a minute";
 
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
 
@@ -2068,6 +2110,67 @@ mod tests {
             "{gone}"
         );
         assert!(!gone.contains("<code"), "{gone}");
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn host_strings_replace_every_step_wording() {
+        let strings = NostrAuthStrings {
+            login_with: "Sign in via {method}".to_owned(),
+            method_bunker: "Signer app".to_owned(),
+            unlock: "Open".to_owned(),
+            cancel: "Stop".to_owned(),
+            unlocking: "Working".to_owned(),
+            ..NostrAuthStrings::default()
+        };
+        let render = |view: &dyn Fn() -> String| {
+            Owner::new().with(|| {
+                provide_context(Text(StoredValue::new(strings.clone())));
+                view()
+            })
+        };
+        let list = render(&|| {
+            let (platform, _) = signal(Platform::server_default());
+            let (_, set_step) = signal(ModalStep::MethodSelect);
+            view! {
+                <StepMethodSelect
+                    platform=platform
+                    config=NostrAuthConfig::default()
+                    set_step=set_step
+                    locked=Signal::stored(None)
+                />
+            }
+            .to_html()
+        });
+        assert!(list.contains("Sign in via Signer app"), "{list}");
+        assert!(!list.contains("Login with"), "{list}");
+        let unlock = render(&|| {
+            view! {
+                <StepNcryptsecUnlock
+                    attempt=Attempt::new()
+                    on_auth=Callback::new(|_: AuthResult| {})
+                    set_error=signal(None::<String>).1
+                    set_step=signal(ModalStep::NcryptsecUnlock).1
+                    saved=Signal::stored(Some(saved_ncryptsec()))
+                    locked=Signal::stored(Some(locked_ncryptsec()))
+                    report=Callback::new(|_| {})
+                    format_key=None
+                    config=NostrAuthConfig::default()
+                />
+            }
+            .to_html()
+        });
+        assert!(unlock.contains("Open</button>"), "{unlock}");
+        assert!(!unlock.contains("Unlock<"), "{unlock}");
+    }
+
+    #[test]
+    fn default_strings_are_the_shipped_english() {
+        let t = NostrAuthStrings::default();
+        assert_eq!(t.title_method_select, "Connect to Nostr");
+        assert_eq!(t.cancel, "Cancel");
+        assert_eq!(t.unlocking, BUSY_COPY);
+        assert_eq!(NostrAuthConfig::default().strings, t);
     }
 
     #[cfg(feature = "ssr")]
