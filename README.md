@@ -92,7 +92,7 @@ fn Home() -> impl IntoView {
 | `is_authenticated` | A session is present. Not proof of identity, see [Security limits](#security-limits) |
 | `is_restoring` | A saved session is being restored |
 | `has_saved_session` | localStorage holds a session, restored or not |
-| `locked_session` | A saved passkey or ncryptsec that `show_login` unlocks, with its key and method. `None` if it can never open (see `restore_error`) |
+| `locked_session` | A saved passkey or ncryptsec that `show_login` unlocks, with its key and method. `None` if its stored value can never open (see `restore_error`) |
 | `restore_error` | Why the saved session did not restore. Untrusted display text |
 | `show_login` | Opens the modal, or restores a saved passkey. With a saved ncryptsec it opens a password-only unlock step. Call it from a click handler |
 | `logout` | Logs out, deletes the saved session, closes the modal and ends a bunker session for good |
@@ -405,10 +405,11 @@ What is saved per method, besides the public key:
   `is_authenticated` is false, as in the quick start.
 - **Offer "Unlock" when `locked_session` is `Some`.** Call `show_login` from it, as in the quick
   start, and keep "Forget saved session" beside it in every case. A saved ncryptsec otherwise
-  leaves a logged-out page after every reload. A wrong password keeps it; a stored value no
-  password can open, found at load or at unlock, is reported in `restore_error` and not offered
-  again until the page reloads (a key that does not match its ncryptsec only shows when the unlock
-  decrypts it, so a reload offers it once more). A login or a logout removes it.
+  leaves a logged-out page after every reload. A wrong password keeps it. A stored value no
+  password can open is reported in `restore_error` at load, and `locked_session` reads `None`. A
+  key that does not match its ncryptsec only shows when the unlock decrypts it: then
+  `restore_error` says why, the modal moves to the full ncryptsec step, and `locked_session` stays
+  `Some`. A login or a logout removes it.
 - **Never hide the login button behind `is_restoring`.** With a relay down a restore can take
   minutes, and an extension restore gives up after 30 s with `ExtensionTimeout`, or with
   `ExtensionNotFound` if `window.nostr` never appears. A login or logout
@@ -571,6 +572,12 @@ Run inside `nix develop`, then open `http://localhost:3000`:
   URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
 - The crate never writes to the console. Errors are returned, and a failed restore is in
   `restore_error` as before. To see each step, see [Debugging](#debugging).
+- Sessions saved by 0.4 use the old JSON shape and now read as nothing stored, so users sign in
+  again once after upgrading. A 0.4 record, which can hold a bunker pairing key or an ncryptsec,
+  stays in localStorage, unread and with no Forget button, until the next login that saves a
+  session, or a logout.
+- `PersistedSession` is now an enum with one variant per login method, and `PersistedMethod` is
+  removed.
 - A saved session is read from storage when a login or a restore lands, not from a copy made at
   mount, so two providers sharing a storage key no longer act on a stale value. The stored record
   is no longer rewritten on load.
