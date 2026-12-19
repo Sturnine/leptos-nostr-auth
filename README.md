@@ -467,7 +467,7 @@ The full rules, per case and across tabs, are on `NostrAuthProvider` on docs.rs.
 Every element has a `data-nostr-*` attribute:
 
 ```css
-[data-nostr-backdrop]        { /* overlay */ }
+[data-nostr-backdrop]        { /* the <dialog>: size it to the viewport, see below */ }
 [data-nostr-modal]           { /* dialog box */ }
 [data-nostr-modal-header]    { /* header row */ }
 [data-nostr-modal-title]     { /* "Connect to Nostr" */ }
@@ -495,6 +495,22 @@ Every element has a `data-nostr-*` attribute:
 [data-nostr-auth-prompt]     { /* signer approval prompt, shown even with the modal closed */ }
 [data-nostr-auth-url]        { /* its link */ }
 ```
+
+The backdrop is a native modal `<dialog>` opened with `showModal()`. The page behind it is inert,
+Tab stays inside, and focus returns to the element that had it when the modal opens. The browser
+gives a `<dialog>` a box of its own (`margin`, `border`, `max-width`, `max-height`), so size it
+yourself:
+
+```css
+[data-nostr-backdrop] {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%; max-width: none; max-height: none;
+    margin: 0; border: 0; padding: 1rem;
+}
+```
+
+A click that lands on the `<dialog>` itself, outside `[data-nostr-modal]`, counts as a backdrop
+click. Escape is handled by the crate, so `close_on_escape: false` keeps the modal open.
 
 ## Raw nsec paste
 
@@ -606,6 +622,10 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 
 ## Upgrading from 0.4
 
+- The modal's backdrop is now a `<dialog data-nostr-backdrop>` and `[data-nostr-modal]` is a plain
+  `div` inside it, without `role="dialog"` or `aria-modal`; the `<dialog>` carries the label. A
+  stylesheet that sized the old backdrop `div` needs the resets under [Styling](#styling), and a
+  selector such as `div[data-nostr-backdrop]` or `[role="dialog"]` no longer matches.
 - With `ncryptsec_worker_url` set, a worker that does not start is now
   `NostrAuthError::NcryptsecWorkerFailed` instead of a decrypt on the main thread. Check that the
   URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).

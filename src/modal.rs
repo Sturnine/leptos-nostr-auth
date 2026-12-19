@@ -11,6 +11,7 @@ use leptos::html::Input;
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos::wasm_bindgen::JsCast;
 use leptos_use_event_listener::use_event_listener;
 use leptos_use_window::use_window;
 use nostr::key::PublicKey;
@@ -376,16 +377,6 @@ pub fn NostrAuthModal(
         );
     }
 
-    let pressed_on_backdrop = StoredValue::new(false);
-    let backdrop_press = move |e: leptos::ev::PointerEvent| {
-        pressed_on_backdrop.set_value(e.target() == e.current_target());
-    };
-    let backdrop_click = move |e: leptos::ev::MouseEvent| {
-        let pressed = pressed_on_backdrop.get_value();
-        pressed_on_backdrop.set_value(false);
-        backdrop_closes(pressed, e.target() == e.current_target())
-    };
-
     let _ = use_event_listener(use_window(), leptos::ev::keydown, {
         move |e| {
             if e.key() == "Escape" && config.get_value().close_on_escape {
@@ -413,22 +404,15 @@ pub fn NostrAuthModal(
     view! {
         <Portal>
             <Show when=move || open.get()>
-                <div
-                    data-nostr-backdrop=""
-                    on:pointerdown=backdrop_press
-                    on:click=move |e| {
-                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
+                <ModalDialog
+                    label="Connect to Nostr"
+                    labelled_by=MODAL_TITLE_ID
+                    on_backdrop=move |()| {
+                        if config.get_value().close_on_backdrop_click {
                             close();
                         }
                     }
                 >
-                    <div
-                        role="dialog"
-                        aria-modal="true"
-                        aria-label="Connect to Nostr"
-                        data-nostr-modal=""
-                        on:click=|e| e.stop_propagation()
-                    >
                         <ModalHeader
                             step=step
                             on_back=back
@@ -517,27 +501,18 @@ pub fn NostrAuthModal(
                                 {move || error.get().unwrap_or_default()}
                             </div>
                         </Show>
-                    </div>
-                </div>
+                </ModalDialog>
             </Show>
             // Approval links arrive at signing and restore too, while the modal is closed
             <Show when=move || !open.get() && current_auth_url().is_some()>
-                <div
-                    data-nostr-backdrop=""
-                    on:pointerdown=backdrop_press
-                    on:click=move |e| {
-                        if backdrop_click(e) && config.get_value().close_on_backdrop_click {
+                <ModalDialog
+                    label="Approve a pending request"
+                    on_backdrop=move |()| {
+                        if config.get_value().close_on_backdrop_click {
                             dismiss_auth_prompt();
                         }
                     }
                 >
-                    <div
-                        role="dialog"
-                        aria-modal="true"
-                        aria-label="Approve a pending request"
-                        data-nostr-modal=""
-                        on:click=|e| e.stop_propagation()
-                    >
                         <AuthUrlPrompt />
                         <button
                             aria-label="Dismiss approval link"
@@ -546,10 +521,95 @@ pub fn NostrAuthModal(
                         >
                             "Dismiss"
                         </button>
-                    </div>
-                </div>
+                </ModalDialog>
             </Show>
         </Portal>
+    }
+}
+
+const MODAL_TITLE_ID: &str = "nostr-auth-modal-title";
+
+/// A native modal `<dialog>`: the page behind is inert, Tab stays inside, and focus returns to the
+/// opener on unmount. The dialog is the full-viewport backdrop, so a click that lands on itself is
+/// a click outside the box.
+#[component]
+fn ModalDialog(
+    label: &'static str,
+    #[prop(optional)] labelled_by: Option<&'static str>,
+    #[prop(into)] on_backdrop: Callback<()>,
+    children: Children,
+) -> impl IntoView {
+    let dialog = NodeRef::<leptos::html::Dialog>::new();
+    let opener = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    dialog.on_load(move |dialog| {
+        opener.set_value(
+            document()
+                .active_element()
+                .and_then(|active| active.dyn_into().ok()),
+        );
+        // Server-rendered markup arrives open, and `showModal` throws on an open dialog.
+        if dialog.open() {
+            dialog.close();
+        }
+        let _ = dialog.show_modal();
+    });
+    let unmounting = StoredValue::new_local(false);
+    let last_focused = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    on_cleanup(move || {
+        unmounting.try_set_value(true);
+        // Focus is a no-op while the modal dialog still makes the page inert.
+        if let Some(dialog) = dialog.get_untracked() {
+            dialog.close();
+        }
+        if let Some(opener) = opener.try_update_value(Option::take).flatten()
+            && opener.is_connected()
+        {
+            let _ = opener.focus();
+        }
+    });
+
+    let pressed_on_backdrop = StoredValue::new(false);
+    view! {
+        <dialog
+            node_ref=dialog
+            aria-label=labelled_by.is_none().then_some(label)
+            aria-labelledby=labelled_by
+            data-nostr-backdrop=""
+            on:pointerdown=move |e| {
+                pressed_on_backdrop.set_value(e.target() == e.current_target());
+            }
+            on:click=move |e| {
+                let pressed = pressed_on_backdrop.get_value();
+                pressed_on_backdrop.set_value(false);
+                if backdrop_closes(pressed, e.target() == e.current_target()) {
+                    on_backdrop.run(());
+                }
+            }
+            // The page closes it, and Escape's own close would leave a mounted dialog closed.
+            on:cancel=|e: leptos::ev::Event| e.prevent_default()
+            on:focusin=move |e| {
+                last_focused.set_value(e.target().and_then(|t| t.dyn_into().ok()));
+            }
+            on:close=move |_| {
+                if !unmounting.get_value()
+                    && let Some(dialog) = dialog.get_untracked()
+                    && dialog.is_connected()
+                    && !dialog.open()
+                {
+                    let last = last_focused.get_value();
+                    let _ = dialog.show_modal();
+                    if let Some(last) = last
+                        && last.is_connected()
+                    {
+                        let _ = last.focus();
+                    }
+                }
+            }
+        >
+            <div data-nostr-modal="" on:click=|e| e.stop_propagation()>
+                {children()}
+            </div>
+        </dialog>
     }
 }
 
@@ -642,6 +702,7 @@ fn ModalHeader(
                     </button>
                 </Show>
                 <h2
+                    id=MODAL_TITLE_ID
                     data-nostr-modal-title=""
                 >
                     {move || step.get().title()}
@@ -1783,6 +1844,26 @@ mod tests {
             let (_, set_error) = signal(None::<String>);
             view(set_error, Callback::new(|_: AuthResult| {}))
         })
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn dialog_is_a_labelled_native_dialog_around_the_panel() {
+        let html = in_owner(|_, _| {
+            view! {
+                <ModalDialog label="Connect to Nostr" labelled_by="t" on_backdrop=|()| {}>
+                    "inside"
+                </ModalDialog>
+            }
+            .to_html()
+        });
+        assert!(html.starts_with("<dialog"), "{html}");
+        assert!(html.contains(r#"aria-labelledby="t""#), "{html}");
+        assert!(!html.contains("aria-label="), "{html}");
+        assert!(html.contains("data-nostr-backdrop"), "{html}");
+        assert!(html.contains("data-nostr-modal"), "{html}");
+        assert!(!html.contains("aria-modal"), "{html}");
+        assert!(html.contains("inside"), "{html}");
     }
 
     #[cfg(feature = "ssr")]
