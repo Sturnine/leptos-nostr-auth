@@ -483,13 +483,16 @@ Every element has a `data-nostr-*` attribute:
 [data-nostr-step]            { /* a login step; the value names it: extension, bunker, passkey,
                                  readonly, ncryptsec, ncryptsec-unlock, nsec-warn, nsec */ }
 [data-nostr-busy]            { /* on a step while it waits for a signer, a ceremony or a decrypt */ }
+button[aria-busy="true"]    { /* the button that started the work, still labelled and enabled */ }
 [data-nostr-switch-key]      { /* "Use a different key" on the unlock step */ }
 [data-nostr-tip]             { /* tip */ }
 [data-nostr-info]            { /* note */ }
 [data-nostr-warning]         { /* security warning */ }
 [data-nostr-error]           { /* error message */ }
 [data-nostr-input]           { /* text input */ }
-[data-nostr-spinner]         { /* spinner */ }
+[data-nostr-spinner]         { /* spinner, aria-hidden */ }
+[data-nostr-status]          { /* live region with the busy text; empty when idle */ }
+[data-nostr-cancel]          { /* Cancel on the extension, passkey and bunker waiting steps */ }
 [data-nostr-back]            { /* back button */ }
 [data-nostr-close]           { /* close button */ }
 [data-nostr-auth-prompt]     { /* signer approval prompt, shown even with the modal closed */ }
@@ -511,6 +514,12 @@ yourself:
 
 A click that lands on the `<dialog>` itself, outside `[data-nostr-modal]`, counts as a backdrop
 click. Escape is handled by the crate, so `close_on_escape: false` keeps the modal open.
+
+While a step works, its button keeps its label and gets `aria-busy="true"`. It is not `disabled`,
+and a second click does nothing. The busy sentence is in a separate `[data-nostr-status]`
+element with `aria-live="polite"`, which is empty when idle. The extension, passkey and bunker
+waiting steps have a Cancel button, `[data-nostr-cancel]`. Cancel on the extension step returns to
+the method list; on the others it stops the attempt and stays on the step.
 
 ## Raw nsec paste
 
@@ -622,6 +631,10 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 
 ## Upgrading from 0.4
 
+- Busy buttons are no longer `disabled`: they keep their label, carry `aria-busy="true"`, and the
+  busy text is in a `[data-nostr-status]` element beside them. A spinner is `aria-hidden` with no
+  `aria-label`, so a selector such as `span[aria-label]` no longer matches it; use
+  `[data-nostr-spinner]`. A `:disabled` style for these buttons now needs `[aria-busy="true"]`.
 - The modal's backdrop is now a `<dialog data-nostr-backdrop>` and `[data-nostr-modal]` is a plain
   `div` inside it, without `role="dialog"` or `aria-modal`; the `<dialog>` carries the label. A
   stylesheet that sized the old backdrop `div` needs the resets under [Styling](#styling), and a

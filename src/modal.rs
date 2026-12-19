@@ -613,6 +613,23 @@ fn ModalDialog(
     }
 }
 
+/// Rendering follows a signal write on the next tick, so focus waits for it.
+fn focus_after_render(selector: &'static str) {
+    set_timeout(
+        move || {
+            if let Some(el) = document()
+                .query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = el.focus();
+            }
+        },
+        core::time::Duration::ZERO,
+    );
+}
+
 /// A hostile signer can time its link to land under the user's next click.
 const AUTH_LINK_ARM_MS: f64 = 500.0;
 
@@ -908,7 +925,7 @@ fn StepExtension(
     set_error: WriteSignal<Option<String>>,
     on_back: Callback<()>,
 ) -> impl IntoView {
-    let (loading, set_loading) = signal(true);
+    let (loading, set_loading) = signal(false);
 
     let login = move || {
         set_error.set(None);
@@ -934,25 +951,24 @@ fn StepExtension(
     view! {
         <div data-nostr-step="extension" data-nostr-busy=move || loading.get().then_some("")>
             <Show when=move || loading.get()>
-                <span
-                    aria-label="Waiting for extension…"
-                    aria-live="polite"
-                    data-nostr-spinner=""
-                />
-                <p>
-                    "Waiting for extension approval…"
-                </p>
+                <span aria-hidden="true" data-nostr-spinner="" />
             </Show>
-            <Show when=move || !loading.get()>
+            <Status text=move || loading.get().then_some("Waiting for extension approval…") />
+            <Show
+                when=move || loading.get()
+                fallback=move || view! {
+                    <button on:click=move |_| login()>"Try again"</button>
+                    <button on:click=move |_| on_back.run(())>"Choose a different method"</button>
+                }
+            >
                 <button
-                    on:click=move |_| login()
+                    data-nostr-cancel=""
+                    on:click=move |_| {
+                        on_back.run(());
+                        focus_after_render("[data-nostr-method]");
+                    }
                 >
-                    "Try again"
-                </button>
-                <button
-                    on:click=move |_| on_back.run(())
-                >
-                    "Choose a different method"
+                    "Cancel"
                 </button>
             </Show>
         </div>
@@ -1043,15 +1059,24 @@ fn StepBunker(
                 }
             />
 
-            <button
-                disabled=move || loading.get()
-                on:click=move |_| connect()
-            >
-                <Show when=move || loading.get() fallback=|| view! { "Connect" }>
-                    <span data-nostr-spinner="" />
-                    "Connecting…"
-                </Show>
-            </button>
+            <SubmitButton
+                loading=loading.into()
+                idle="Connect"
+                busy="Connecting…"
+                on_click=connect
+            />
+            <Show when=move || loading.get()>
+                <button
+                    data-nostr-cancel=""
+                    on:click=move |_| {
+                        attempt.cancel();
+                        set_loading.set(false);
+                        focus_after_render("[data-nostr-input=\"bunker-uri\"]");
+                    }
+                >
+                    "Cancel"
+                </button>
+            </Show>
         </div>
     }
 }
@@ -1111,17 +1136,24 @@ fn StepPasskey(
                     "A passkey may have been saved anyway. Remove the 'nostr' passkey from your password manager or device before trying again."
                 </div>
             </Show>
+            <Status
+                text=move || {
+                    (sub_step.get() == PasskeySubStep::Loading)
+                        .then_some("Complete the biometric prompt…")
+                }
+            />
             <Show when=move || sub_step.get() == PasskeySubStep::Choose fallback=move || view! {
-                <div>
-                    <span
-                        aria-label="Waiting for biometric…"
-                        aria-live="polite"
-                        data-nostr-spinner=""
-                    />
-                    <p>
-                        "Complete the biometric prompt…"
-                    </p>
-                </div>
+                <span aria-hidden="true" data-nostr-spinner="" />
+                <button
+                    data-nostr-cancel=""
+                    on:click=move |_| {
+                        attempt.cancel();
+                        set_sub_step.set(PasskeySubStep::Choose);
+                        focus_after_render("[data-nostr-step=\"passkey\"] button");
+                    }
+                >
+                    "Cancel"
+                </button>
             }>
                 <p>
                     "Your Nostr identity is derived from your passkey using a deterministic algorithm.
@@ -1213,22 +1245,34 @@ const fn clears_ncryptsec(e: &NostrAuthError) -> bool {
 
 const BUSY_COPY: &str = "Unlocking your key, this can take up to a minute";
 
+/// A live region that stays mounted, so a screen reader announces text that appears in it.
+#[component]
+fn Status(#[prop(into)] text: Signal<Option<&'static str>>) -> impl IntoView {
+    view! {
+        <p aria-live="polite" data-nostr-status="">
+            {move || text.get()}
+        </p>
+    }
+}
+
 #[component]
 fn SubmitButton(
     loading: Signal<bool>,
     idle: &'static str,
+    busy: &'static str,
     on_click: impl Fn() + 'static,
 ) -> impl IntoView {
     view! {
         <button
-            disabled=move || loading.get()
+            aria-busy=move || loading.get().then_some("true")
             on:click=move |_| on_click()
         >
-            <Show when=move || loading.get() fallback=move || idle>
-                <span data-nostr-spinner="" />
-                {BUSY_COPY}
+            <Show when=move || loading.get()>
+                <span aria-hidden="true" data-nostr-spinner="" />
             </Show>
+            {idle}
         </button>
+        <Status text=move || loading.get().then_some(busy) />
     }
 }
 
@@ -1392,6 +1436,7 @@ fn StepNcryptsec(
             <SubmitButton
                 loading=form.loading.into()
                 idle="Decrypt and sign in"
+                busy=BUSY_COPY
                 on_click=decrypt
             />
         </div>
@@ -1467,6 +1512,7 @@ fn StepNcryptsecUnlock(
             <SubmitButton
                 loading=form.loading.into()
                 idle="Unlock"
+                busy=BUSY_COPY
                 on_click=unlock
             />
 
@@ -2013,16 +2059,25 @@ mod tests {
     fn submit_button_busy_html() {
         let render = |loading: bool| {
             Owner::new().with(|| {
-                view! { <SubmitButton loading=Signal::stored(loading) idle="Go" on_click=|| {} /> }
+                view! { <SubmitButton loading=Signal::stored(loading) idle="Go" busy=BUSY_COPY on_click=|| {} /> }
                     .to_html()
             })
         };
         let busy = render(true);
-        assert!(busy.contains("disabled"), "{busy}");
+        assert!(busy.contains(r#"aria-busy="true""#), "{busy}");
+        assert!(!busy.contains("disabled"), "{busy}");
         assert!(busy.contains("data-nostr-spinner"), "{busy}");
-        assert!(busy.contains(BUSY_COPY), "{busy}");
+        assert!(busy.contains("Go</button>"), "{busy}");
+        assert!(
+            busy.contains(&format!(r#"data-nostr-status="">{BUSY_COPY}</p>"#)),
+            "{busy}"
+        );
         let idle = render(false);
-        assert!(idle.contains("Go") && !idle.contains("disabled"), "{idle}");
+        assert!(idle.contains("Go") && !idle.contains("aria-busy"), "{idle}");
+        assert!(
+            idle.contains(r#"aria-live="polite""#) && idle.contains("data-nostr-status"),
+            "{idle}"
+        );
         assert!(
             !idle.contains("data-nostr-spinner") && !idle.contains(BUSY_COPY),
             "{idle}"
@@ -2046,7 +2101,9 @@ mod tests {
             }
             .to_html()
         });
-        assert!(waiting.contains("data-nostr-busy"), "{waiting}");
+        assert!(!waiting.contains("data-nostr-busy"), "{waiting}");
+        assert!(waiting.contains("data-nostr-status"), "{waiting}");
+        assert!(!bunker_html().contains("data-nostr-cancel"));
     }
 
     #[cfg(all(feature = "ssr", feature = "insecure_nsec_input"))]
