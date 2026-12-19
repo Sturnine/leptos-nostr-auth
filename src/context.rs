@@ -16,10 +16,9 @@ use leptos_use_window::use_window;
 use crate::modal::{Attempt, NostrAuthModal, ProviderLink};
 use crate::platform::{effective_rp_id, page_has_been_active, prompt_allowed};
 use crate::storage::{
-    LoginStorageAction, NcryptsecId, RestorePlan, awaited_session, begin_passkey_restore,
-    initial_restoring, is_logout_storage_event, is_ncryptsec_of, locked_session_of,
-    login_storage_action, read_session, remove_session, restore_lands, restore_plan,
-    restore_session, write_session,
+    LoginStorageAction, Restorable, RestorePlan, awaited_session, begin_passkey_restore,
+    initial_restoring, is_logout_storage_event, locked_session_of, login_storage_action,
+    read_session, remove_session, restore_lands, restore_plan, restore_session, write_session,
 };
 use crate::types::{
     AuthResult, LockedSession, NostrAuthConfig, NostrAuthError, PersistedSession, npub_or_hex,
@@ -61,10 +60,11 @@ pub struct NostrAuthContext {
     pub has_saved_session: Signal<bool>,
     /// The saved passkey or ncryptsec that `show_login` unlocks, and whose key it is. `Some` only
     /// when nobody is logged in, no restore is running, and the method is allowed and can open.
-    /// A stored value that can never open, found at load or by the unlock step, reads `None` and
-    /// is reported in `restore_error`: offer "Forget". A key that does not match its ncryptsec shows
-    /// only once the unlock decrypts it, and reads `None` then until the page reloads. A failed
-    /// passkey click keeps it `Some`. As `has_saved_session`, `None` on the first hydrated render.
+    /// A stored value that can never open, found at load, reads `None` and is reported in
+    /// `restore_error`: offer "Forget". A key that does not match its ncryptsec shows only once
+    /// the unlock decrypts it: `restore_error` says why, the modal moves to the full step, and it
+    /// stays `Some`. A failed passkey click keeps it `Some`. As `has_saved_session`, `None` on the
+    /// first hydrated render.
     pub locked_session: Signal<Option<LockedSession>>,
     /// Why the stored session did not restore. It is kept and retried on the next load, or for a
     /// passkey, on the next login click. `None` for a passkey or ncryptsec awaiting its click or
@@ -144,14 +144,14 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 /// | Stored passkey at page load | Kept | Logged out, no prompt. `restore_error` stays `None` unless the stored data can never restore. The login click restores it |
 /// | Stored ncryptsec at page load | Kept | Logged out, no prompt and no decrypting. `restore_error` stays `None` unless the stored data can never open. `show_login` opens a password-only unlock step |
 /// | Wrong password at unlock | Kept | The step shows the error and stays |
-/// | Unlock finds the saved ncryptsec can never open (it is invalid, or opens another key than the stored one) | Kept | Switches to the full ncryptsec step; `restore_error` says why and `locked_session` reads `None`, until the page reloads, a login or a logout. A reload offers it again, and the unlock decrypts again to find out |
+/// | Unlock finds the saved ncryptsec can never open (it is invalid, or opens another key than the stored one) | Kept | Switches to the full ncryptsec step; `restore_error` says why and `locked_session` stays `Some`. A reload or another unlock decrypts it again to find out |
 /// | Failed or cancelled restore, any method | Kept | Logged out, retried on the next load (once per load, never retried on a timer), or for a passkey on the next login click, whose failure also opens the modal |
 /// | Another key on restore, any method | Kept | The other key is never adopted. `restore_error` is `SignerKeyMismatch`; switching the signer back restores it |
 /// | Extension returns an invalid key string on restore | Kept | `restore_error` is `InvalidPublicKey`; restores once the extension returns the stored key |
 /// | Extension does not answer within 30 s on restore | Kept | Logged out; `restore_error` is `ExtensionTimeout`. A later answer is discarded; retried on the next load |
-/// | Stored data can never restore (bad hex, missing fields, bad base64) | Kept | Logged out, no prompt or network call; `restore_error` says why |
+/// | Stored passkey or ncryptsec that can never restore (bad base64, an unparseable ncryptsec) | Kept | Logged out, no prompt or network call; `restore_error` says why |
 /// | Stored method not in `allowed_methods` | Kept | Logged out, no prompt or network call; `restore_error` is `RestoreMethodNotAllowed` |
-/// | Stored JSON cannot be decoded | Kept | Reads as nothing stored. `logout` removes it |
+/// | Stored JSON cannot be decoded (bad hex, a key off the curve, missing fields) | Kept | Reads as nothing stored. `logout` removes it |
 /// | New login, persistable method | Overwritten | |
 /// | New login, not persistable, same public key | Kept | A reload restores the stored login |
 /// | New login, not persistable, different public key | Cleared | A reload is logged out instead of returning the old identity |
@@ -257,11 +257,9 @@ pub fn NostrAuthProvider(
         cfg.with_value(|c| restore_plan(c.persist_session, session, &c.allowed_methods))
     };
     let setup_plan = stored_session.with_untracked(|s| plan_for(s.as_ref()));
-    let (restoring, set_restoring) = signal(initial_restoring(hydrating, setup_plan));
+    let (restoring, set_restoring) = signal(initial_restoring(hydrating, &setup_plan));
     let (settled, set_settled) = signal(!hydrating);
     let (restore_error, set_restore_error) = signal(None::<NostrAuthError>);
-    // Compared by value, so another tab's write lifts it.
-    let (refused, set_refused) = signal(None::<NcryptsecId>);
 
     let attempt = Attempt::new();
     let restore_handle = StoredValue::new(None::<AbortHandle>);
@@ -290,7 +288,6 @@ pub fn NostrAuthProvider(
         });
         set_restoring.set(false);
         set_restore_error.set(None);
-        set_refused.set(None);
     };
 
     let _ = use_event_listener(use_window(), leptos::ev::storage, move |ev| {
@@ -356,9 +353,13 @@ pub fn NostrAuthProvider(
         let session = stored_session.get_untracked();
         match (plan_for(session.as_ref()), session) {
             (RestorePlan::Restore, Some(session)) => {
+                // Unreachable: `restore_plan` returns `Restore` only for restorable methods.
+                let Some(restorable) = Restorable::from_persisted(session) else {
+                    return;
+                };
                 let timeout = cfg.with_value(|c| c.bunker_timeout_secs);
                 debug!(
-                    method = session.method.login_method().name(),
+                    method = restorable.login_method().name(),
                     "restoring the stored session"
                 );
                 let (handle, registration) = AbortHandle::new_pair();
@@ -366,7 +367,7 @@ pub fn NostrAuthProvider(
                 set_restoring.set(true);
                 spawn_local(async move {
                     if let Ok(result) =
-                        Abortable::new(restore_session(&session, timeout), registration).await
+                        Abortable::new(restore_session(&restorable, timeout), registration).await
                     {
                         land_restore(result);
                     }
@@ -374,7 +375,7 @@ pub fn NostrAuthProvider(
             }
             (RestorePlan::AwaitClick | RestorePlan::AwaitPassword, Some(session)) => {
                 debug!(
-                    method = session.method.login_method().name(),
+                    method = session.login_method().name(),
                     "stored session waits for the login click or password"
                 );
                 if let Err(e) = awaited_session(&session) {
@@ -447,17 +448,9 @@ pub fn NostrAuthProvider(
         if !settled.get() || restoring.get() || auth.with(Option::is_some) {
             return None;
         }
-        let refused = refused.get();
         // `.with`: a clone would copy a bunker's pairing key.
         stored_session.with(|s| {
-            cfg.with_value(|c| {
-                locked_session_of(
-                    c.persist_session,
-                    s.as_ref(),
-                    refused.as_ref(),
-                    &c.allowed_methods,
-                )
-            })
+            cfg.with_value(|c| locked_session_of(c.persist_session, s.as_ref(), &c.allowed_methods))
         })
     })
     .into();
@@ -526,11 +519,8 @@ pub fn NostrAuthProvider(
         set_show_modal.set(false);
     });
 
-    let refuse_saved = Callback::new(move |(id, error): (NcryptsecId, NostrAuthError)| {
-        if stored_session.with_untracked(|s| s.as_ref().is_some_and(|s| is_ncryptsec_of(s, &id))) {
-            set_refused.set(Some(id));
-            set_restore_error.set(Some(error));
-        }
+    let report_error = Callback::new(move |error: NostrAuthError| {
+        set_restore_error.set(Some(error));
     });
 
     let link = ProviderLink {
@@ -538,7 +528,7 @@ pub fn NostrAuthProvider(
         is_authenticated,
         locked: locked_session,
         saved: stored_session.into(),
-        refuse_saved,
+        report_error,
     };
 
     view! {
@@ -559,70 +549,82 @@ pub fn NostrAuthProvider(
 #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
 mod tests {
     use super::*;
-    use crate::types::PersistedMethod;
+    use crate::types::LoginMethod;
 
-    const READ_ONLY_JSON: &str = r#"{"public_key_hex":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","method":"ReadOnly","bunker_uri":null,"bunker_client_secret_hex":null,"passkey_credential_id":null}"#;
-    const BUNKER_JSON: &str = r#"{"public_key_hex":"aa","method":"Bunker","bunker_uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","bunker_client_secret_hex":"cc","passkey_credential_id":null}"#;
+    const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+    const EXTENSION_JSON: &str = r#"{"method":"Extension","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
+    const READ_ONLY_JSON: &str = r#"{"method":"ReadOnly","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
+    const BUNKER_JSON: &str = r#"{"method":"Bunker","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","client_secret_hex":"cc"}"#;
+    const PASSKEY_JSON: &str = r#"{"method":"Passkey","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","credential_id":"AAEC"}"#;
+    const NCRYPTSEC_JSON: &str = r#"{"method":"Ncryptsec","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","ncryptsec":"ncryptsec1xx"}"#;
 
-    const NCRYPTSEC_JSON: &str = r#"{"public_key_hex":"aa","method":"Ncryptsec","bunker_uri":null,"bunker_client_secret_hex":null,"passkey_credential_id":null,"ncryptsec":"ncryptsec1xx"}"#;
-
-    fn ncryptsec() -> PersistedSession {
-        PersistedSession {
-            public_key_hex: "aa".to_owned(),
-            method: PersistedMethod::Ncryptsec,
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            passkey_credential_id: None,
-            ncryptsec: Some("ncryptsec1xx".to_owned()),
-        }
+    fn public_key() -> nostr::key::PublicKey {
+        nostr::key::PublicKey::from_hex(USER).unwrap()
     }
 
-    fn read_only() -> PersistedSession {
-        PersistedSession {
-            public_key_hex: "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"
-                .to_owned(),
-            method: PersistedMethod::ReadOnly,
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            passkey_credential_id: None,
-            ncryptsec: None,
-        }
-    }
-
-    fn bunker() -> PersistedSession {
-        PersistedSession {
-            public_key_hex: "aa".to_owned(),
-            method: PersistedMethod::Bunker,
-            bunker_uri: Some("bunker://bb?relay=wss%3A%2F%2Frelay.example".to_owned()),
-            bunker_client_secret_hex: Some("cc".to_owned()),
-            passkey_credential_id: None,
-            ncryptsec: None,
-        }
+    fn sessions() -> [(PersistedSession, &'static str); 5] {
+        let public_key = public_key();
+        [
+            (PersistedSession::Extension { public_key }, EXTENSION_JSON),
+            (
+                PersistedSession::Bunker {
+                    public_key,
+                    uri: "bunker://bb?relay=wss%3A%2F%2Frelay.example".to_owned(),
+                    client_secret_hex: "cc".to_owned(),
+                },
+                BUNKER_JSON,
+            ),
+            (
+                PersistedSession::Passkey {
+                    public_key,
+                    credential_id: "AAEC".to_owned(),
+                },
+                PASSKEY_JSON,
+            ),
+            (PersistedSession::ReadOnly { public_key }, READ_ONLY_JSON),
+            (
+                PersistedSession::Ncryptsec {
+                    public_key,
+                    ncryptsec: "ncryptsec1xx".to_owned(),
+                },
+                NCRYPTSEC_JSON,
+            ),
+        ]
     }
 
     #[test]
     fn persisted_session_json_format() {
-        let enc = |s| serde_json::to_string(&s).unwrap();
-        assert_eq!(enc(read_only()), READ_ONLY_JSON);
-        assert_eq!(enc(bunker()), BUNKER_JSON);
-        assert_eq!(enc(ncryptsec()), NCRYPTSEC_JSON);
+        for (session, json) in sessions() {
+            assert_eq!(serde_json::to_string(&session).unwrap(), json);
+        }
     }
 
     #[test]
     fn baseline_session_restores() {
-        const BASELINE: &str = r#"{"public_key_hex":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","method":"ReadOnly","bunker_uri":null,"bunker_client_secret_hex":null,"passkey_credential_id":null}"#;
-        let dec = serde_json::from_str::<PersistedSession>(BASELINE).unwrap();
-        assert_eq!(BASELINE, READ_ONLY_JSON);
-        let restored = crate::storage::tests::first_poll(restore_session(&dec, 1));
+        let dec = serde_json::from_str::<PersistedSession>(READ_ONLY_JSON).unwrap();
+        assert_eq!(
+            restore_plan(true, Some(&dec), &LoginMethod::all()),
+            RestorePlan::Restore
+        );
+        let restorable = Restorable::from_persisted(dec).unwrap();
+        assert_eq!(
+            restorable,
+            Restorable::ReadOnly {
+                public_key: public_key()
+            }
+        );
+        let restored = crate::storage::tests::first_poll(restore_session(&restorable, 1));
         assert!(matches!(restored, Some(Ok(AuthResult::ReadOnly(_)))));
     }
 
     #[test]
     fn persisted_session_decodes_stored_literal() {
-        let dec = |s| serde_json::from_str::<PersistedSession>(s).unwrap();
-        assert_eq!(dec(READ_ONLY_JSON), read_only());
-        assert_eq!(dec(BUNKER_JSON), bunker());
-        assert_eq!(dec(NCRYPTSEC_JSON), ncryptsec());
+        for (session, json) in sessions() {
+            assert_eq!(
+                serde_json::from_str::<PersistedSession>(json).unwrap(),
+                session
+            );
+        }
     }
 }
 
@@ -631,7 +633,6 @@ mod tests {
 mod stale_restore {
     use super::*;
     use crate::signers::test_ws::tick;
-    use crate::types::PersistedMethod;
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -639,13 +640,8 @@ mod stale_restore {
     const OTHER: &str = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
     fn stored(pk: &str) -> String {
-        serde_json::to_string(&PersistedSession {
-            public_key_hex: pk.to_owned(),
-            method: PersistedMethod::Extension,
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            passkey_credential_id: None,
-            ncryptsec: None,
+        serde_json::to_string(&PersistedSession::Extension {
+            public_key: nostr::key::PublicKey::from_hex(pk).unwrap(),
         })
         .unwrap()
     }

@@ -1,21 +1,70 @@
-use std::sync::Arc;
-
 use nostr::key::PublicKey;
 use zeroize::Zeroizing;
 
 use crate::signers::{
     BunkerSession, Nip07Handle, PasskeySession, PendingPasskey, RawKeySession, ReadOnlyHandle,
-    parse_ncryptsec, public_key_from_hex,
+    parse_ncryptsec,
 };
-use crate::types::{
-    AuthResult, LockedSession, LoginMethod, NostrAuthError, PersistedMethod, PersistedSession,
-};
+use crate::types::{AuthResult, LockedSession, LoginMethod, NostrAuthError, PersistedSession};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A stored session that restores without the user.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Restorable {
+    Extension {
+        public_key: PublicKey,
+    },
+    Bunker {
+        public_key: PublicKey,
+        uri: String,
+        client_secret_hex: String,
+    },
+    ReadOnly {
+        public_key: PublicKey,
+    },
+}
+
+impl Restorable {
+    /// Moves the stored value out; `None` for a method that restores only with the user.
+    pub fn from_persisted(session: PersistedSession) -> Option<Self> {
+        match session {
+            PersistedSession::Extension { public_key } => Some(Self::Extension { public_key }),
+            PersistedSession::Bunker {
+                public_key,
+                uri,
+                client_secret_hex,
+            } => Some(Self::Bunker {
+                public_key,
+                uri,
+                client_secret_hex,
+            }),
+            PersistedSession::ReadOnly { public_key } => Some(Self::ReadOnly { public_key }),
+            PersistedSession::Passkey { .. } | PersistedSession::Ncryptsec { .. } => None,
+        }
+    }
+
+    pub const fn login_method(&self) -> LoginMethod {
+        match self {
+            Self::Extension { .. } => LoginMethod::Extension,
+            Self::Bunker { .. } => LoginMethod::Bunker,
+            Self::ReadOnly { .. } => LoginMethod::ReadOnly,
+        }
+    }
+}
+
+impl core::fmt::Debug for Restorable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Restorable")
+            .field(&self.login_method())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestorePlan {
     Nothing,
     /// The stored method left `allowed_methods`. No prompt, no network, session kept.
     NotAllowed,
+    /// Restores without the user; see `Restorable::from_persisted`.
     Restore,
     /// A stored passkey, which restores only from the login click. No prompt, session kept.
     AwaitClick,
@@ -30,14 +79,15 @@ pub fn restore_plan(
 ) -> RestorePlan {
     match stored {
         Some(session) if persist => {
-            if !allowed.contains(&session.method.login_method()) {
-                RestorePlan::NotAllowed
-            } else if session.method == PersistedMethod::Passkey {
-                RestorePlan::AwaitClick
-            } else if session.method == PersistedMethod::Ncryptsec {
-                RestorePlan::AwaitPassword
-            } else {
-                RestorePlan::Restore
+            if !allowed.contains(&session.login_method()) {
+                return RestorePlan::NotAllowed;
+            }
+            match session {
+                PersistedSession::Passkey { .. } => RestorePlan::AwaitClick,
+                PersistedSession::Ncryptsec { .. } => RestorePlan::AwaitPassword,
+                PersistedSession::Extension { .. }
+                | PersistedSession::Bunker { .. }
+                | PersistedSession::ReadOnly { .. } => RestorePlan::Restore,
             }
         }
         _ => RestorePlan::Nothing,
@@ -45,8 +95,8 @@ pub fn restore_plan(
 }
 
 /// Server HTML cannot know storage, so a hydrated first render must start false.
-pub fn initial_restoring(hydrating: bool, plan: RestorePlan) -> bool {
-    !hydrating && plan == RestorePlan::Restore
+pub const fn initial_restoring(hydrating: bool, plan: &RestorePlan) -> bool {
+    !hydrating && matches!(plan, RestorePlan::Restore)
 }
 
 pub enum LoginStorageAction {
@@ -59,7 +109,6 @@ pub enum LoginStorageAction {
     Clear,
 }
 
-/// Keys compare parsed, so an unparseable stored key counts as a different identity.
 pub fn login_storage_action(
     persist: bool,
     stored: Option<&PersistedSession>,
@@ -69,9 +118,8 @@ pub fn login_storage_action(
     if !persist {
         return LoginStorageAction::Keep;
     }
-    let other_identity_stored = stored.is_some_and(|session| {
-        PublicKey::from_hex(&session.public_key_hex).ok().as_ref() != Some(next_public_key)
-    });
+    let other_identity_stored =
+        stored.is_some_and(|session| session.public_key() != next_public_key);
     match next_persisted {
         Some(session) => LoginStorageAction::Overwrite {
             session,
@@ -148,14 +196,17 @@ pub fn is_logout_storage_event(
 pub fn passkey_restore_target(
     session: &PersistedSession,
 ) -> Result<(PublicKey, Vec<u8>), NostrAuthError> {
-    let stored_pk = public_key_from_hex(&session.public_key_hex)?;
-    let cred_id_b64 = session.passkey_credential_id.as_deref().ok_or_else(|| {
-        debug!("restore: no passkey credential ID stored");
-        NostrAuthError::PasskeyFailed("no credential ID stored".into())
-    })?;
+    let PersistedSession::Passkey {
+        public_key,
+        credential_id,
+    } = session
+    else {
+        debug!("restore: no passkey stored");
+        return Err(NostrAuthError::PasskeyFailed("no passkey stored".into()));
+    };
     let cred_id = base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        cred_id_b64,
+        credential_id,
     )
     .map_err(|e| {
         debug!("restore: the stored passkey credential ID cannot be decoded");
@@ -167,25 +218,40 @@ pub fn passkey_restore_target(
             "no credential ID stored".into(),
         ));
     }
-    Ok((stored_pk, cred_id))
+    Ok((*public_key, cred_id))
 }
 
 /// The stored key and ncryptsec, after the checks that need no password and no scrypt.
 pub fn ncryptsec_restore_target(
     session: &PersistedSession,
 ) -> Result<(PublicKey, &str), NostrAuthError> {
-    let stored_pk = public_key_from_hex(&session.public_key_hex)?;
-    let ncryptsec = session
-        .ncryptsec
-        .as_deref()
-        .filter(|_| session.method == PersistedMethod::Ncryptsec)
-        .ok_or_else(|| {
-            debug!("restore: no ncryptsec stored");
-            NostrAuthError::InvalidNcryptsec("no ncryptsec stored".into())
-        })?;
+    let PersistedSession::Ncryptsec {
+        public_key,
+        ncryptsec,
+    } = session
+    else {
+        debug!("restore: no ncryptsec stored");
+        return Err(NostrAuthError::InvalidNcryptsec(
+            "no ncryptsec stored".into(),
+        ));
+    };
     parse_ncryptsec(ncryptsec)
         .inspect_err(|_| debug!("restore: the stored ncryptsec is invalid"))?;
-    Ok((stored_pk, ncryptsec))
+    Ok((*public_key, ncryptsec))
+}
+
+/// Whether the store still holds this key and ncryptsec: another tab may have replaced it during
+/// a slow decrypt.
+pub fn is_stored_ncryptsec(
+    stored: Option<&PersistedSession>,
+    public_key: &PublicKey,
+    ncryptsec: &str,
+) -> bool {
+    matches!(
+        stored,
+        Some(PersistedSession::Ncryptsec { public_key: k, ncryptsec: n })
+            if k == public_key && n == ncryptsec
+    )
 }
 
 /// Refuses a key other than the stored one, so unlock never signs in as a key it did not show. A
@@ -204,27 +270,13 @@ pub fn check_unlocked(
     }
 }
 
-/// A stored ncryptsec session's key (hex) and ncryptsec: all the unlock step copies out of storage.
-pub type NcryptsecId = (String, Arc<str>);
-
-pub fn is_ncryptsec_of(session: &PersistedSession, (key_hex, ncryptsec): &NcryptsecId) -> bool {
-    session.method == PersistedMethod::Ncryptsec
-        && session.public_key_hex == *key_hex
-        && session.ncryptsec.as_deref() == Some(&**ncryptsec)
-}
-
-/// The saved session `show_login` will unlock, or `None`. `refused` is a stored value the unlock
-/// step proved can never open.
+/// The saved session `show_login` will unlock, or `None`.
 pub fn locked_session_of(
     persist: bool,
     stored: Option<&PersistedSession>,
-    refused: Option<&NcryptsecId>,
     allowed: &[LoginMethod],
 ) -> Option<LockedSession> {
     let s = stored?;
-    if refused.is_some_and(|id| is_ncryptsec_of(s, id)) {
-        return None;
-    }
     match restore_plan(persist, Some(s), allowed) {
         RestorePlan::AwaitClick | RestorePlan::AwaitPassword => awaited_session(s).ok(),
         _ => None,
@@ -234,13 +286,13 @@ pub fn locked_session_of(
 /// A passkey or ncryptsec session that waits for the user, validated: the one rule behind
 /// `locked_session` and the load-time `restore_error`.
 pub fn awaited_session(session: &PersistedSession) -> Result<LockedSession, NostrAuthError> {
-    let public_key = match session.method {
-        PersistedMethod::Ncryptsec => ncryptsec_restore_target(session)?.0,
+    let public_key = match session {
+        PersistedSession::Ncryptsec { .. } => ncryptsec_restore_target(session)?.0,
         _ => passkey_restore_target(session)?.0,
     };
     Ok(LockedSession {
         public_key,
-        method: session.method.login_method(),
+        method: session.login_method(),
     })
 }
 
@@ -274,65 +326,46 @@ pub fn begin_passkey_restore(
 /// its prompt. Public docs and the README quote it as "30 s".
 pub const EXTENSION_RESTORE_TIMEOUT_MS: u32 = 30_000;
 
-/// A passkey fails closed, never prompting (see [`begin_passkey_restore`]), and an ncryptsec never
-/// decrypts. The extension's answer is bounded by [`EXTENSION_RESTORE_TIMEOUT_MS`]; a timeout is
+/// A passkey and an ncryptsec never restore here: the plan holds them for the login click and the
+/// password. The extension's answer is bounded by [`EXTENSION_RESTORE_TIMEOUT_MS`]; a timeout is
 /// `ExtensionTimeout`, and the caller keeps the session as for any failure. An extension that has
 /// not injected `window.nostr` yet is waited for within that bound, then `ExtensionNotFound`.
 pub async fn restore_session(
-    session: &PersistedSession,
+    session: &Restorable,
     bunker_timeout_secs: u32,
 ) -> Result<AuthResult, NostrAuthError> {
     restore_session_within(session, bunker_timeout_secs, EXTENSION_RESTORE_TIMEOUT_MS).await
 }
 
 async fn restore_session_within(
-    session: &PersistedSession,
+    session: &Restorable,
     bunker_timeout_secs: u32,
     extension_timeout_ms: u32,
 ) -> Result<AuthResult, NostrAuthError> {
-    let stored_pk = public_key_from_hex(&session.public_key_hex)?;
-
-    match session.method {
-        PersistedMethod::Extension => {
+    match session {
+        Restorable::Extension { public_key } => {
             let handle = Nip07Handle::get_public_key_within(extension_timeout_ms).await?;
-            if handle.public_key != stored_pk {
+            if handle.public_key != *public_key {
                 debug!("restore: the extension holds another key than the stored one");
                 return Err(NostrAuthError::SignerKeyMismatch);
             }
             Ok(AuthResult::Extension(handle))
         }
-        PersistedMethod::Bunker => {
-            let uri = session
-                .bunker_uri
-                .as_deref()
-                .ok_or_else(|| NostrAuthError::InvalidBunkerUri("no URI stored".into()))?;
-            let client_secret_hex = session
-                .bunker_client_secret_hex
-                .as_deref()
-                .ok_or_else(|| NostrAuthError::InvalidBunkerUri("no session key stored".into()))?;
+        Restorable::Bunker {
+            public_key,
+            uri,
+            client_secret_hex,
+        } => {
             let session =
                 BunkerSession::reconnect(uri, bunker_timeout_secs, client_secret_hex).await?;
-            if session.public_key != stored_pk {
+            if session.public_key != *public_key {
                 debug!("restore: the bunker holds another key than the stored one");
                 return Err(NostrAuthError::SignerKeyMismatch);
             }
             Ok(AuthResult::Bunker(Box::new(session)))
         }
-        PersistedMethod::Passkey => {
-            // Reached only by a plan bug. A prompt here would have no user gesture.
-            passkey_restore_target(session)?;
-            Err(NostrAuthError::PasskeyFailed(
-                "a passkey restores only from the login click".into(),
-            ))
-        }
-        PersistedMethod::Ncryptsec => {
-            ncryptsec_restore_target(session)?;
-            Err(NostrAuthError::InvalidNcryptsec(
-                "an ncryptsec restores only with its password".into(),
-            ))
-        }
-        PersistedMethod::ReadOnly => Ok(AuthResult::ReadOnly(ReadOnlyHandle {
-            public_key: stored_pk,
+        Restorable::ReadOnly { public_key } => Ok(AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: *public_key,
         })),
     }
 }
@@ -350,8 +383,7 @@ pub fn restore_lands(
 /// Another tab can store a different identity while a restore runs.
 pub fn restore_is_current(stored: Option<&PersistedSession>, restored: &AuthResult) -> bool {
     stored.is_some_and(|s| {
-        public_key_from_hex(&s.public_key_hex).is_ok_and(|pk| pk == restored.public_key())
-            && restored.login_method() == s.method.login_method()
+        *s.public_key() == restored.public_key() && restored.login_method() == s.login_method()
     })
 }
 
@@ -372,7 +404,6 @@ pub mod tests {
 
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
     const OTHER: &str = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
-    const OFF_CURVE: &str = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34";
 
     pub fn first_poll<F: Future>(fut: F) -> Option<F::Output> {
         match pin!(fut).poll(&mut Context::from_waker(Waker::noop())) {
@@ -381,19 +412,46 @@ pub mod tests {
         }
     }
 
-    fn session(pk: &str, method: PersistedMethod) -> PersistedSession {
-        PersistedSession {
-            public_key_hex: pk.to_owned(),
-            method,
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            passkey_credential_id: None,
-            ncryptsec: None,
+    fn key(hex: &str) -> PublicKey {
+        PublicKey::from_hex(hex).unwrap()
+    }
+
+    fn extension(pk: &str) -> PersistedSession {
+        PersistedSession::Extension {
+            public_key: key(pk),
+        }
+    }
+
+    fn read_only(pk: &str) -> PersistedSession {
+        PersistedSession::ReadOnly {
+            public_key: key(pk),
+        }
+    }
+
+    fn passkey_session(pk: &str, id: &str) -> PersistedSession {
+        PersistedSession::Passkey {
+            public_key: key(pk),
+            credential_id: id.to_owned(),
+        }
+    }
+
+    fn ncryptsec_session(pk: &str, ncryptsec: &str) -> PersistedSession {
+        PersistedSession::Ncryptsec {
+            public_key: key(pk),
+            ncryptsec: ncryptsec.to_owned(),
+        }
+    }
+
+    fn bunker_target(uri: &str, secret: &str) -> Restorable {
+        Restorable::Bunker {
+            public_key: key(USER),
+            uri: uri.to_owned(),
+            client_secret_hex: secret.to_owned(),
         }
     }
 
     fn user_key() -> PublicKey {
-        PublicKey::from_hex(USER).unwrap()
+        key(USER)
     }
 
     fn action(
@@ -404,7 +462,8 @@ pub mod tests {
         login_storage_action(persist, stored, &user_key(), next)
     }
 
-    fn restore_err(s: &PersistedSession) -> NostrAuthError {
+    #[cfg(not(feature = "ssr"))]
+    fn restore_err(s: &Restorable) -> NostrAuthError {
         match first_poll(restore_session(s, 1)) {
             Some(Err(e)) => e,
             Some(Ok(_)) => panic!("restored"),
@@ -412,83 +471,31 @@ pub mod tests {
         }
     }
 
-    const METHODS: [PersistedMethod; 5] = [
-        PersistedMethod::Extension,
-        PersistedMethod::Bunker,
-        PersistedMethod::Passkey,
-        PersistedMethod::ReadOnly,
-        PersistedMethod::Ncryptsec,
-    ];
+    fn every_method() -> [PersistedSession; 5] {
+        [
+            extension(USER),
+            bunker_session(),
+            passkey_session(USER, "AAEC"),
+            read_only(USER),
+            ncryptsec_session(USER, "ncryptsec1xx"),
+        ]
+    }
 
-    #[test]
-    fn never_restorable_bad_pubkey_each_method() {
-        for method in METHODS {
-            assert!(matches!(
-                restore_err(&session("zz", method)),
-                NostrAuthError::InvalidPublicKey(_)
-            ));
+    fn bunker_session() -> PersistedSession {
+        PersistedSession::Bunker {
+            public_key: user_key(),
+            uri: format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example"),
+            client_secret_hex: "44".repeat(32),
         }
-    }
-
-    #[test]
-    fn never_restorable_off_curve_each_method() {
-        for method in METHODS {
-            assert!(matches!(
-                restore_err(&session(OFF_CURVE, method)),
-                NostrAuthError::InvalidPublicKey(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn never_restorable_missing_uri() {
-        let s = PersistedSession {
-            bunker_client_secret_hex: Some("44".repeat(32)),
-            ..session(USER, PersistedMethod::Bunker)
-        };
-        assert!(matches!(
-            restore_err(&s),
-            NostrAuthError::InvalidBunkerUri(_)
-        ));
-    }
-
-    #[test]
-    fn never_restorable_missing_secret() {
-        let s = PersistedSession {
-            bunker_uri: Some(format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example")),
-            ..session(USER, PersistedMethod::Bunker)
-        };
-        assert!(matches!(
-            restore_err(&s),
-            NostrAuthError::InvalidBunkerUri(_)
-        ));
-    }
-
-    #[test]
-    fn never_restorable_missing_credential() {
-        assert!(matches!(
-            restore_err(&session(USER, PersistedMethod::Passkey)),
-            NostrAuthError::PasskeyFailed(_)
-        ));
-    }
-
-    #[test]
-    fn never_restorable_bad_base64() {
-        let s = PersistedSession {
-            passkey_credential_id: Some("!!!".to_owned()),
-            ..session(USER, PersistedMethod::Passkey)
-        };
-        assert!(matches!(restore_err(&s), NostrAuthError::PasskeyFailed(_)));
     }
 
     #[cfg(not(feature = "ssr"))]
     #[test]
     fn never_restorable_bad_client_secret() {
-        let s = PersistedSession {
-            bunker_uri: Some(format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example")),
-            bunker_client_secret_hex: Some("zz".to_owned()),
-            ..session(USER, PersistedMethod::Bunker)
-        };
+        let s = bunker_target(
+            &format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example"),
+            "zz",
+        );
         assert!(matches!(
             restore_err(&s),
             NostrAuthError::BunkerConnectionFailed(_)
@@ -498,11 +505,7 @@ pub mod tests {
     #[cfg(not(feature = "ssr"))]
     #[test]
     fn never_restorable_bad_uri() {
-        let s = PersistedSession {
-            bunker_uri: Some("notauri".to_owned()),
-            bunker_client_secret_hex: Some("44".repeat(32)),
-            ..session(USER, PersistedMethod::Bunker)
-        };
+        let s = bunker_target("notauri", &"44".repeat(32));
         assert!(matches!(
             restore_err(&s),
             NostrAuthError::InvalidBunkerUri(_)
@@ -514,60 +517,23 @@ pub mod tests {
     fn restore_error_text_quotes_no_stored_secret() {
         const SENTINEL: &str = "SENTINELSECRET";
         let cases = [
-            (
-                Some(format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example")),
-                Some(SENTINEL.to_owned()),
+            bunker_target(
+                &format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example"),
+                SENTINEL,
             ),
-            (Some(format!("bunker://{SENTINEL}")), Some("44".repeat(32))),
-            (None, Some(SENTINEL.to_owned())),
+            bunker_target(&format!("bunker://{SENTINEL}"), &"44".repeat(32)),
         ];
-        for (bunker_uri, bunker_client_secret_hex) in cases {
-            let s = PersistedSession {
-                bunker_uri,
-                bunker_client_secret_hex,
-                ..session(USER, PersistedMethod::Bunker)
-            };
+        for s in cases {
             let e = restore_err(&s);
             assert!(!e.to_string().contains(SENTINEL));
             assert!(!format!("{e:?}").contains(SENTINEL));
         }
     }
 
-    fn passkey_session(pk: &str, id: Option<&str>) -> PersistedSession {
-        PersistedSession {
-            passkey_credential_id: id.map(str::to_owned),
-            ..session(pk, PersistedMethod::Passkey)
-        }
-    }
-
-    #[test]
-    fn passkey_target_bad_key() {
-        assert!(matches!(
-            passkey_restore_target(&passkey_session("zz", Some("AAEC"))),
-            Err(NostrAuthError::InvalidPublicKey(_))
-        ));
-    }
-
-    #[test]
-    fn passkey_target_off_curve() {
-        assert!(matches!(
-            passkey_restore_target(&passkey_session(OFF_CURVE, Some("AAEC"))),
-            Err(NostrAuthError::InvalidPublicKey(_))
-        ));
-    }
-
-    #[test]
-    fn passkey_target_missing_id() {
-        assert!(matches!(
-            passkey_restore_target(&passkey_session(USER, None)),
-            Err(NostrAuthError::PasskeyFailed(_))
-        ));
-    }
-
     #[test]
     fn passkey_target_empty_id() {
         assert!(matches!(
-            passkey_restore_target(&passkey_session(USER, Some(""))),
+            passkey_restore_target(&passkey_session(USER, "")),
             Err(NostrAuthError::PasskeyFailed(_))
         ));
     }
@@ -575,35 +541,29 @@ pub mod tests {
     #[test]
     fn passkey_target_bad_base64() {
         assert!(matches!(
-            passkey_restore_target(&passkey_session(USER, Some("!!!"))),
+            passkey_restore_target(&passkey_session(USER, "!!!")),
+            Err(NostrAuthError::PasskeyFailed(_))
+        ));
+    }
+
+    #[test]
+    fn passkey_target_refuses_another_method() {
+        assert!(matches!(
+            passkey_restore_target(&extension(USER)),
             Err(NostrAuthError::PasskeyFailed(_))
         ));
     }
 
     #[test]
     fn passkey_target_decodes_base64url() {
-        let (pk, id) = passkey_restore_target(&passkey_session(USER, Some("-_-_"))).unwrap();
+        let (pk, id) = passkey_restore_target(&passkey_session(USER, "-_-_")).unwrap();
         assert_eq!(pk, user_key());
         assert_eq!(id, [0xfb, 0xff, 0xbf]);
-    }
-
-    // A browser call would panic on the default native run, so its kill counts only there.
-    #[test]
-    fn restore_session_never_prompts_for_passkey() {
-        let e = restore_err(&passkey_session(USER, Some("AAEC")));
-        assert!(e.to_string().contains("login click"));
     }
 
     const CRYPTSEC: &str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p";
     const CRYPTSEC_PUBKEY: &str =
         "672a31bfc59d3f04548ec9b7daeeba2f61814e8ccc40448045007f5479f693a3";
-
-    fn ncryptsec_session(pk: &str, ncryptsec: Option<&str>) -> PersistedSession {
-        PersistedSession {
-            ncryptsec: ncryptsec.map(str::to_owned),
-            ..session(pk, PersistedMethod::Ncryptsec)
-        }
-    }
 
     #[test]
     fn ncryptsec_target_rejects_unopenable_stored_data() {
@@ -616,11 +576,9 @@ pub mod tests {
             .to_bech32()
             .unwrap();
         for bad in [
-            ncryptsec_session("zz", Some(CRYPTSEC)),
-            ncryptsec_session(OFF_CURVE, Some(CRYPTSEC)),
-            ncryptsec_session(USER, None),
-            ncryptsec_session(USER, Some("not-an-ncryptsec")),
-            ncryptsec_session(USER, Some(&over)),
+            ncryptsec_session(USER, "not-an-ncryptsec"),
+            ncryptsec_session(USER, &over),
+            extension(USER),
         ] {
             assert!(ncryptsec_restore_target(&bad).is_err(), "{bad:?}");
         }
@@ -628,80 +586,49 @@ pub mod tests {
 
     #[test]
     fn ncryptsec_target_returns_key_and_string() {
-        let stored = ncryptsec_session(CRYPTSEC_PUBKEY, Some(CRYPTSEC));
+        let stored = ncryptsec_session(CRYPTSEC_PUBKEY, CRYPTSEC);
         let (pk, nc) = ncryptsec_restore_target(&stored).unwrap();
         assert_eq!(pk.to_hex(), CRYPTSEC_PUBKEY);
         assert_eq!(nc, CRYPTSEC);
     }
 
     #[test]
-    fn restore_session_never_decrypts_ncryptsec() {
-        let e = restore_err(&ncryptsec_session(CRYPTSEC_PUBKEY, Some(CRYPTSEC)));
-        assert!(e.to_string().contains("with its password"));
-    }
-
-    #[test]
     fn unlock_refuses_another_key() {
         let opened = || RawKeySession::from_ncryptsec(CRYPTSEC, "nostr").unwrap();
-        let other = PublicKey::from_hex(OTHER).unwrap();
+        let other = key(OTHER);
         assert!(matches!(
             check_unlocked(&other, opened()),
             Err(NostrAuthError::InvalidNcryptsec(m)) if m.contains("different key")
         ));
-        let own = PublicKey::from_hex(CRYPTSEC_PUBKEY).unwrap();
+        let own = key(CRYPTSEC_PUBKEY);
         assert!(check_unlocked(&own, opened()).is_ok());
-    }
-
-    fn id_of(s: &PersistedSession) -> NcryptsecId {
-        (
-            s.public_key_hex.clone(),
-            Arc::from(s.ncryptsec.as_deref().unwrap_or_default()),
-        )
     }
 
     #[test]
     fn locked_session_of_table() {
         let all = LoginMethod::all();
-        let nc = ncryptsec_session(CRYPTSEC_PUBKEY, Some(CRYPTSEC));
-        let locked = |s: &PersistedSession, refused: Option<&PersistedSession>| {
-            let refused = refused.map(id_of);
-            locked_session_of(true, Some(s), refused.as_ref(), &all)
-                .map(|l| (l.public_key.to_hex(), l.method))
+        let nc = ncryptsec_session(CRYPTSEC_PUBKEY, CRYPTSEC);
+        let locked = |s: &PersistedSession| {
+            locked_session_of(true, Some(s), &all).map(|l| (l.public_key.to_hex(), l.method))
         };
         assert_eq!(
-            locked(&nc, None),
+            locked(&nc),
             Some((CRYPTSEC_PUBKEY.to_owned(), LoginMethod::Ncryptsec))
         );
-        assert_eq!(locked(&nc, Some(&nc)), None);
-        let other_key = ncryptsec_session(USER, Some(CRYPTSEC));
-        let other_string = PersistedSession {
-            ncryptsec: Some(format!("{CRYPTSEC}x")),
-            ..nc.clone()
-        };
-        assert!(locked(&nc, Some(&other_key)).is_some());
-        assert!(locked(&nc, Some(&other_string)).is_some());
-        let passkey = passkey_session(USER, Some("AAEC"));
         assert_eq!(
-            locked(&passkey, None),
+            locked(&passkey_session(USER, "AAEC")),
             Some((USER.to_owned(), LoginMethod::Passkey))
         );
-        assert_eq!(
-            locked(&session(USER, PersistedMethod::ReadOnly), None),
-            None
-        );
-        assert_eq!(
-            locked(&session(USER, PersistedMethod::Extension), None),
-            None
-        );
-        assert_eq!(locked(&ncryptsec_session(USER, None), None), None);
+        assert_eq!(locked(&read_only(USER)), None);
+        assert_eq!(locked(&extension(USER)), None);
         let without: Vec<_> = all
             .iter()
             .filter(|m| **m != LoginMethod::Ncryptsec)
             .cloned()
             .collect();
-        assert!(locked_session_of(true, Some(&nc), None, &without).is_none());
-        assert!(locked_session_of(false, Some(&nc), None, &all).is_none());
-        assert!(locked_session_of(true, None, None, &all).is_none());
+        assert!(locked_session_of(true, Some(&nc), &without).is_none());
+        assert!(locked_session_of(false, Some(&nc), &all).is_none());
+        assert!(locked_session_of(true, None, &all).is_none());
     }
 
     #[test]
@@ -711,17 +638,13 @@ pub mod tests {
 
     #[test]
     fn restore_is_current_matches_stored_identity_and_method() {
-        let read_only = |pk: &str| {
-            AuthResult::ReadOnly(ReadOnlyHandle {
-                public_key: PublicKey::from_hex(pk).unwrap(),
-            })
-        };
-        let restored = read_only(USER);
+        let restored = AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: key(USER),
+        });
         let cases = [
-            (Some(session(USER, PersistedMethod::ReadOnly)), true),
-            (Some(session(OTHER, PersistedMethod::ReadOnly)), false),
-            (Some(session(USER, PersistedMethod::Extension)), false),
-            (Some(session("zz", PersistedMethod::ReadOnly)), false),
+            (Some(read_only(USER)), true),
+            (Some(read_only(OTHER)), false),
+            (Some(extension(USER)), false),
             (None, false),
         ];
         for (stored, want) in cases {
@@ -730,9 +653,9 @@ pub mod tests {
         let unlocked =
             AuthResult::Ncryptsec(RawKeySession::from_ncryptsec(CRYPTSEC, "nostr").unwrap());
         let cases = [
-            (ncryptsec_session(CRYPTSEC_PUBKEY, Some(CRYPTSEC)), true),
-            (ncryptsec_session(USER, Some(CRYPTSEC)), false),
-            (session(CRYPTSEC_PUBKEY, PersistedMethod::ReadOnly), false),
+            (ncryptsec_session(CRYPTSEC_PUBKEY, CRYPTSEC), true),
+            (ncryptsec_session(USER, CRYPTSEC), false),
+            (read_only(CRYPTSEC_PUBKEY), false),
         ];
         for (stored, want) in cases {
             assert_eq!(restore_is_current(Some(&stored), &unlocked), want);
@@ -741,16 +664,16 @@ pub mod tests {
 
     #[test]
     fn dropped_restore_does_not_land() {
-        let read_only = || {
+        let read_only_auth = || {
             AuthResult::ReadOnly(ReadOnlyHandle {
-                public_key: PublicKey::from_hex(USER).unwrap(),
+                public_key: key(USER),
             })
         };
-        let stored = session(USER, PersistedMethod::ReadOnly);
-        let other = session(OTHER, PersistedMethod::ReadOnly);
-        assert!(restore_lands(Some(&stored), &Ok(read_only())));
-        assert!(!restore_lands(Some(&other), &Ok(read_only())));
-        assert!(!restore_lands(None, &Ok(read_only())));
+        let stored = read_only(USER);
+        let other = read_only(OTHER);
+        assert!(restore_lands(Some(&stored), &Ok(read_only_auth())));
+        assert!(!restore_lands(Some(&other), &Ok(read_only_auth())));
+        assert!(!restore_lands(None, &Ok(read_only_auth())));
         assert!(!restore_lands(
             Some(&stored),
             &Err(NostrAuthError::ExtensionNotFound)
@@ -759,12 +682,11 @@ pub mod tests {
 
     #[test]
     fn persistable_login_overwrites() {
-        let next = session(USER, PersistedMethod::ReadOnly);
+        let next = read_only(USER);
         let cases = [
             (None, false),
-            (Some(session(USER, PersistedMethod::Extension)), false),
-            (Some(session(OTHER, PersistedMethod::Extension)), true),
-            (Some(session("zz", PersistedMethod::Extension)), true),
+            (Some(extension(USER)), false),
+            (Some(extension(OTHER)), true),
         ];
         for (stored, want) in cases {
             match action(true, stored.as_ref(), Some(next.clone())) {
@@ -782,16 +704,7 @@ pub mod tests {
 
     #[test]
     fn nonpersistable_same_key_keeps() {
-        let stored = session(USER, PersistedMethod::Extension);
-        assert!(matches!(
-            action(true, Some(&stored), None),
-            LoginStorageAction::Keep
-        ));
-    }
-
-    #[test]
-    fn nonpersistable_uppercase_hex_is_same() {
-        let stored = session(&USER.to_uppercase(), PersistedMethod::Extension);
+        let stored = extension(USER);
         assert!(matches!(
             action(true, Some(&stored), None),
             LoginStorageAction::Keep
@@ -800,16 +713,7 @@ pub mod tests {
 
     #[test]
     fn nonpersistable_different_clears() {
-        let stored = session(OTHER, PersistedMethod::Extension);
-        assert!(matches!(
-            action(true, Some(&stored), None),
-            LoginStorageAction::Clear
-        ));
-    }
-
-    #[test]
-    fn nonpersistable_unparseable_is_different() {
-        let stored = session("zz", PersistedMethod::Extension);
+        let stored = extension(OTHER);
         assert!(matches!(
             action(true, Some(&stored), None),
             LoginStorageAction::Clear
@@ -823,13 +727,13 @@ pub mod tests {
 
     #[test]
     fn persist_off_never_writes() {
-        let stored = session(OTHER, PersistedMethod::Extension);
-        let next = session(USER, PersistedMethod::ReadOnly);
+        let stored = extension(OTHER);
+        let next = read_only(USER);
         for (s, n) in [
             (Some(&stored), Some(next.clone())),
             (Some(&stored), None),
             (None, Some(next)),
-            (None, Some(ncryptsec_session(USER, Some(CRYPTSEC)))),
+            (None, Some(ncryptsec_session(USER, CRYPTSEC))),
         ] {
             assert!(matches!(action(false, s, n), LoginStorageAction::Keep));
         }
@@ -837,30 +741,58 @@ pub mod tests {
 
     #[test]
     fn removed_method_is_not_allowed() {
-        for method in METHODS {
-            let s = session(USER, method.clone());
+        for s in every_method() {
             let without: Vec<_> = LoginMethod::all()
                 .into_iter()
-                .filter(|m| *m != method.login_method())
+                .filter(|m| *m != s.login_method())
                 .collect();
             assert_eq!(
                 restore_plan(true, Some(&s), &without),
                 RestorePlan::NotAllowed
             );
-            let want = match method {
-                PersistedMethod::Passkey => RestorePlan::AwaitClick,
-                PersistedMethod::Ncryptsec => RestorePlan::AwaitPassword,
-                _ => RestorePlan::Restore,
-            };
-            assert_eq!(restore_plan(true, Some(&s), &LoginMethod::all()), want);
+            let plan = restore_plan(true, Some(&s), &LoginMethod::all());
+            match s {
+                PersistedSession::Passkey { .. } => assert_eq!(plan, RestorePlan::AwaitClick),
+                PersistedSession::Ncryptsec { .. } => {
+                    assert_eq!(plan, RestorePlan::AwaitPassword);
+                }
+                _ => assert!(plan == RestorePlan::Restore, "{plan:?}"),
+            }
         }
     }
 
     #[test]
-    fn persist_off_plan_is_nothing() {
-        let s = session(USER, PersistedMethod::Bunker);
+    fn bunker_restorable_carries_what_reconnect_needs() {
+        let restorable = Restorable::from_persisted(bunker_session());
         assert_eq!(
-            restore_plan(false, Some(&s), &LoginMethod::all()),
+            restorable,
+            Some(bunker_target(
+                &format!("bunker://{OTHER}?relay=wss%3A%2F%2Fr.example"),
+                &"44".repeat(32)
+            ))
+        );
+    }
+
+    #[test]
+    fn stored_ncryptsec_match_is_exact() {
+        let user = PublicKey::from_hex(USER).unwrap();
+        let other = PublicKey::from_hex(OTHER).unwrap();
+        let s = ncryptsec_session(USER, "ncryptsec1aa");
+        assert!(is_stored_ncryptsec(Some(&s), &user, "ncryptsec1aa"));
+        assert!(!is_stored_ncryptsec(Some(&s), &user, "ncryptsec1bb"));
+        assert!(!is_stored_ncryptsec(Some(&s), &other, "ncryptsec1aa"));
+        assert!(!is_stored_ncryptsec(
+            Some(&bunker_session()),
+            &user,
+            "ncryptsec1aa"
+        ));
+        assert!(!is_stored_ncryptsec(None, &user, "ncryptsec1aa"));
+    }
+
+    #[test]
+    fn persist_off_plan_is_nothing() {
+        assert_eq!(
+            restore_plan(false, Some(&bunker_session()), &LoginMethod::all()),
             RestorePlan::Nothing
         );
         assert_eq!(
@@ -871,11 +803,12 @@ pub mod tests {
 
     #[test]
     fn initial_restoring_table() {
+        let restore = RestorePlan::Restore;
         for (hydrating, plan, want) in [
-            (false, RestorePlan::Restore, true),
+            (false, restore.clone(), true),
             (false, RestorePlan::NotAllowed, false),
             (false, RestorePlan::Nothing, false),
-            (true, RestorePlan::Restore, false),
+            (true, restore, false),
             (true, RestorePlan::NotAllowed, false),
             (true, RestorePlan::Nothing, false),
             (false, RestorePlan::AwaitClick, false),
@@ -883,7 +816,7 @@ pub mod tests {
             (false, RestorePlan::AwaitPassword, false),
             (true, RestorePlan::AwaitPassword, false),
         ] {
-            assert_eq!(initial_restoring(hydrating, plan), want);
+            assert_eq!(initial_restoring(hydrating, &plan), want);
         }
     }
 
@@ -954,14 +887,9 @@ mod wasm_tests {
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
     const OTHER: &str = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
-    fn extension_session() -> PersistedSession {
-        PersistedSession {
-            public_key_hex: USER.to_owned(),
-            method: PersistedMethod::Extension,
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            passkey_credential_id: None,
-            ncryptsec: None,
+    fn extension_session() -> Restorable {
+        Restorable::Extension {
+            public_key: PublicKey::from_hex(USER).unwrap(),
         }
     }
 
@@ -1187,17 +1115,14 @@ mod tampered_bunker {
         }
     }
 
-    fn stored(user_hex: &str, remote: &Keys, client: &Keys) -> PersistedSession {
-        PersistedSession {
-            public_key_hex: user_hex.to_owned(),
-            method: PersistedMethod::Bunker,
-            bunker_uri: Some(format!(
+    fn stored(user_hex: &str, remote: &Keys, client: &Keys) -> Restorable {
+        Restorable::Bunker {
+            public_key: PublicKey::from_hex(user_hex).unwrap(),
+            uri: format!(
                 "bunker://{}?relay=wss%3A%2F%2Fsigner.example",
                 remote.public_key().to_hex()
-            )),
-            bunker_client_secret_hex: Some(client.secret_key().to_secret_hex()),
-            passkey_credential_id: None,
-            ncryptsec: None,
+            ),
+            client_secret_hex: client.secret_key().to_secret_hex(),
         }
     }
 
@@ -1438,6 +1363,7 @@ mod session_storage {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     const KEY: &str = "k";
+    const OFF_CURVE: &str = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34";
 
     fn read_only(pk: &str) -> PersistedSession {
         AuthResult::ReadOnly(ReadOnlyHandle {
@@ -1470,6 +1396,11 @@ mod session_storage {
         let removed = read_session(KEY);
         js_sys::eval("__items.set('k', 'not json{')").unwrap();
         let undecodable = read_session(KEY);
+        js_sys::eval(&format!(
+            "__items.set('k', JSON.stringify({{ method: 'ReadOnly', public_key: '{OFF_CURVE}' }}))"
+        ))
+        .unwrap();
+        let off_curve = read_session(KEY);
         js_sys::eval(
             "delete globalThis.localStorage; delete globalThis.__items; delete globalThis.__full;",
         )
@@ -1480,5 +1411,6 @@ mod session_storage {
         assert_eq!(kept, Some(first));
         assert_eq!(removed, None);
         assert_eq!(undecodable, None);
+        assert_eq!(off_curve, None);
     }
 }

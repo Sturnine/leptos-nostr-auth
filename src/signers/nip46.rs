@@ -1651,11 +1651,11 @@ mod tests {
             "bunker://{}?relay=wss%3A%2F%2Fr.example&secret=s3",
             s.remote_pubkey.to_hex()
         );
-        let stored = crate::types::AuthResult::Bunker(Box::new(s))
-            .to_persisted_session()
-            .unwrap()
-            .bunker_uri
-            .unwrap();
+        let Some(crate::types::PersistedSession::Bunker { uri: stored, .. }) =
+            crate::types::AuthResult::Bunker(Box::new(s)).to_persisted_session()
+        else {
+            unreachable!("a bunker session persists as a bunker");
+        };
         assert!(!stored.contains("secret"), "{stored}");
     }
 

@@ -24,7 +24,7 @@ use crate::signers::{
 };
 use std::sync::Arc;
 
-use crate::storage::{NcryptsecId, check_unlocked, ncryptsec_restore_target};
+use crate::storage::{check_unlocked, is_stored_ncryptsec, ncryptsec_restore_target};
 use crate::types::{
     AuthResult, LockedSession, LoginMethod, NostrAuthConfig, NostrAuthError, PersistedSession,
 };
@@ -111,8 +111,8 @@ pub(crate) struct ProviderLink {
     pub(crate) is_authenticated: Signal<bool>,
     pub(crate) locked: Signal<Option<LockedSession>>,
     pub(crate) saved: Signal<Option<PersistedSession>>,
-    /// Marks a stored value the unlock step proved can never open, so `locked` reads `None`.
-    pub(crate) refuse_saved: Callback<(NcryptsecId, NostrAuthError)>,
+    /// Shows an unlock failure that sends the person to the full step.
+    pub(crate) report_error: Callback<NostrAuthError>,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -322,7 +322,7 @@ pub fn NostrAuthModal(
     let attempt = link.map_or_else(Attempt::new, |link| link.attempt);
     let locked = link.map_or_else(|| Signal::stored(None), |link| link.locked);
     let saved = link.map_or_else(|| Signal::stored(None), |link| link.saved);
-    let refuse = link.map_or_else(|| Callback::new(|_| {}), |link| link.refuse_saved);
+    let report = link.map_or_else(|| Callback::new(|_| {}), |link| link.report_error);
     on_cleanup(move || {
         attempt.cancel();
     });
@@ -490,7 +490,7 @@ pub fn NostrAuthModal(
                                         set_step=set_step
                                         saved=saved
                                         locked=locked
-                                        refuse=refuse
+                                        report=report
                                         config=config.get_value()
                                     />
                                 }.into_any(),
@@ -1337,9 +1337,11 @@ fn StepNcryptsecUnlock(
     set_step: WriteSignal<ModalStep>,
     saved: Signal<Option<PersistedSession>>,
     locked: Signal<Option<LockedSession>>,
-    refuse: Callback<(NcryptsecId, NostrAuthError)>,
+    report: Callback<NostrAuthError>,
     config: NostrAuthConfig,
 ) -> impl IntoView {
+    const KEY_CHANGED: &str = "Your saved key has changed. Paste your ncryptsec1... key.";
+
     let form = DecryptForm::new(attempt, on_auth, set_error, config);
     let who = move || locked.with(|locked| locked.as_ref().map(LockedSession::npub));
 
@@ -1358,21 +1360,23 @@ fn StepNcryptsecUnlock(
         let target = saved.with_untracked(|saved| {
             let saved = saved.as_ref()?;
             let (public_key, ncryptsec) = ncryptsec_restore_target(saved).ok()?;
-            Some((
-                public_key,
-                (saved.public_key_hex.clone(), Arc::from(ncryptsec)),
-            ))
+            Some((public_key, Arc::<str>::from(ncryptsec)))
         });
-        let Some((public_key, id)) = target else {
-            to_full_step(Some(
-                "Your saved key has changed. Paste your ncryptsec1... key.",
-            ));
+        let Some((public_key, ncryptsec)) = target else {
+            to_full_step(Some(KEY_CHANGED));
             return;
         };
-        form.submit(Arc::clone(&id.1), Some(public_key), move |e| {
+        let submitted = Arc::clone(&ncryptsec);
+        form.submit(ncryptsec, Some(public_key), move |e| {
             if clears_ncryptsec(e) {
-                let _ = refuse.try_run((id, e.clone()));
-                to_full_step(Some(&e.to_string()));
+                if saved.with_untracked(|saved| {
+                    is_stored_ncryptsec(saved.as_ref(), &public_key, &submitted)
+                }) {
+                    let _ = report.try_run(e.clone());
+                    to_full_step(Some(&e.to_string()));
+                } else {
+                    to_full_step(Some(KEY_CHANGED));
+                }
             }
         });
     };
@@ -1832,7 +1836,7 @@ mod tests {
                     set_step=set_step
                     saved=Signal::stored(saved)
                     locked=Signal::stored(locked)
-                    refuse=Callback::new(|_| {})
+                    report=Callback::new(|_| {})
                     config=NostrAuthConfig::default()
                 />
             }
@@ -1844,7 +1848,7 @@ mod tests {
     fn locked_ncryptsec() -> LockedSession {
         let saved = saved_ncryptsec();
         LockedSession {
-            public_key: PublicKey::from_hex(&saved.public_key_hex).unwrap(),
+            public_key: *saved.public_key(),
             method: LoginMethod::Ncryptsec,
         }
     }

@@ -198,48 +198,27 @@ impl AuthResult {
     /// session saves the still-encrypted ncryptsec, and a session without one saves nothing.
     pub fn to_persisted_session(&self) -> Option<PersistedSession> {
         match self {
-            Self::Extension(h) => Some(PersistedSession {
-                public_key_hex: h.public_key.to_hex(),
-                method: PersistedMethod::Extension,
-                bunker_uri: None,
-                bunker_client_secret_hex: None,
-                passkey_credential_id: None,
-                ncryptsec: None,
+            Self::Extension(h) => Some(PersistedSession::Extension {
+                public_key: h.public_key,
             }),
-            Self::Bunker(s) => Some(PersistedSession {
-                public_key_hex: s.public_key.to_hex(),
-                method: PersistedMethod::Bunker,
-                bunker_uri: s.uri_to_persist(),
-                bunker_client_secret_hex: Some(s.client_secret_hex()),
-                passkey_credential_id: None,
-                ncryptsec: None,
+            Self::Bunker(s) => s.uri_to_persist().map(|uri| PersistedSession::Bunker {
+                public_key: s.public_key,
+                uri,
+                client_secret_hex: s.client_secret_hex(),
             }),
-            Self::Passkey(s) => Some(PersistedSession {
-                public_key_hex: s.public_key.to_hex(),
-                method: PersistedMethod::Passkey,
-                bunker_uri: None,
-                bunker_client_secret_hex: None,
-                passkey_credential_id: Some(base64::Engine::encode(
+            Self::Passkey(s) => Some(PersistedSession::Passkey {
+                public_key: s.public_key,
+                credential_id: base64::Engine::encode(
                     &base64::engine::general_purpose::URL_SAFE_NO_PAD,
                     &s.credential_id,
-                )),
-                ncryptsec: None,
+                ),
             }),
-            Self::ReadOnly(h) => Some(PersistedSession {
-                public_key_hex: h.public_key.to_hex(),
-                method: PersistedMethod::ReadOnly,
-                bunker_uri: None,
-                bunker_client_secret_hex: None,
-                passkey_credential_id: None,
-                ncryptsec: None,
+            Self::ReadOnly(h) => Some(PersistedSession::ReadOnly {
+                public_key: h.public_key,
             }),
-            Self::Ncryptsec(s) => s.ncryptsec().map(|ncryptsec| PersistedSession {
-                public_key_hex: s.public_key.to_hex(),
-                method: PersistedMethod::Ncryptsec,
-                bunker_uri: None,
-                bunker_client_secret_hex: None,
-                passkey_credential_id: None,
-                ncryptsec: Some(ncryptsec.to_owned()),
+            Self::Ncryptsec(s) => s.ncryptsec().map(|ncryptsec| PersistedSession::Ncryptsec {
+                public_key: s.public_key,
+                ncryptsec: ncryptsec.to_owned(),
             }),
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsec(_) => None,
@@ -267,75 +246,124 @@ impl core::fmt::Debug for AuthResult {
 /// What gets written to localStorage.
 ///
 /// Never contains a decrypted Nostr identity key. **Does** contain a live NIP-46 pairing key
-/// (`bunker_client_secret_hex`) for a bunker session, which `logout` does not revoke, and the
+/// (`client_secret_hex`) for a bunker session, which `logout` does not revoke, and the
 /// still-encrypted `ncryptsec` for an ncryptsec session, whose password can be guessed offline by
 /// anyone who reads it. See "Bunkers" and "Security limits" in the README.
 ///
-/// `Debug` prints `bunker_uri`, `bunker_client_secret_hex` and `ncryptsec` as `<redacted>`. Serde
-/// output carries them in full.
+/// Every `public_key` is checked as a point on the curve when decoded, so a stored value with
+/// another shape or an off-curve key reads as nothing stored.
+///
+/// `Debug` prints `uri`, `client_secret_hex` and `ncryptsec` as `<redacted>`. Serde output carries
+/// them in full.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method")]
 #[non_exhaustive]
-pub struct PersistedSession {
-    /// Authenticated public key as lowercase hex.
-    pub public_key_hex: String,
-    /// Which login method was used.
-    pub method: PersistedMethod,
-    /// NIP-46: secret-stripped `bunker://` URI (remote pubkey + relays only) for reconnection.
-    pub bunker_uri: Option<String>,
-    /// NIP-46: hex secret of the local pairing keypair, used to reconnect without the bunker's
-    /// one-time secret. A live credential, though never the user's Nostr identity key.
-    pub bunker_client_secret_hex: Option<String>,
-    /// Passkey: base64url credential ID — used to call `credentials.get()`
-    pub passkey_credential_id: Option<String>,
-    /// Ncryptsec: the NIP-49 `ncryptsec1...` string. Useless without the password, which is never
-    /// stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ncryptsec: Option<String>,
+pub enum PersistedSession {
+    /// NIP-07 browser extension.
+    #[non_exhaustive]
+    Extension {
+        /// Authenticated public key.
+        #[serde(with = "stored_key")]
+        public_key: PublicKey,
+    },
+    /// NIP-46 remote bunker.
+    #[non_exhaustive]
+    Bunker {
+        /// Authenticated public key.
+        #[serde(with = "stored_key")]
+        public_key: PublicKey,
+        /// Secret-stripped `bunker://` URI (remote pubkey and relays only) for reconnection.
+        uri: String,
+        /// Hex secret of the local pairing keypair, used to reconnect without the bunker's
+        /// one-time secret. A live credential, though never the user's Nostr identity key.
+        client_secret_hex: String,
+    },
+    /// WebAuthn passkey. Restores only from the login click.
+    #[non_exhaustive]
+    Passkey {
+        /// Authenticated public key.
+        #[serde(with = "stored_key")]
+        public_key: PublicKey,
+        /// Base64url credential ID, used to call `credentials.get()`.
+        credential_id: String,
+    },
+    /// Read-only public key.
+    #[non_exhaustive]
+    ReadOnly {
+        /// The public key being viewed.
+        #[serde(with = "stored_key")]
+        public_key: PublicKey,
+    },
+    /// NIP-49 ncryptsec. Restores only with its password.
+    #[non_exhaustive]
+    Ncryptsec {
+        /// Authenticated public key.
+        #[serde(with = "stored_key")]
+        public_key: PublicKey,
+        /// The `ncryptsec1...` string. Useless without the password, which is never stored.
+        ncryptsec: String,
+    },
+}
+
+impl PersistedSession {
+    pub(crate) const fn public_key(&self) -> &PublicKey {
+        match self {
+            Self::Extension { public_key }
+            | Self::Bunker { public_key, .. }
+            | Self::Passkey { public_key, .. }
+            | Self::ReadOnly { public_key }
+            | Self::Ncryptsec { public_key, .. } => public_key,
+        }
+    }
+
+    pub(crate) const fn login_method(&self) -> LoginMethod {
+        match self {
+            Self::Extension { .. } => LoginMethod::Extension,
+            Self::Bunker { .. } => LoginMethod::Bunker,
+            Self::Passkey { .. } => LoginMethod::Passkey,
+            Self::ReadOnly { .. } => LoginMethod::ReadOnly,
+            Self::Ncryptsec { .. } => LoginMethod::Ncryptsec,
+        }
+    }
+}
+
+mod stored_key {
+    use nostr::key::PublicKey;
+    use serde::de::Error as _;
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    use crate::signers::public_key_from_hex;
+
+    pub(super) fn serialize<S: Serializer>(key: &PublicKey, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(&key.to_hex())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<PublicKey, D::Error> {
+        public_key_from_hex(&String::deserialize(input)?)
+            .map_err(|_not_a_key| D::Error::custom("not a public key on the curve"))
+    }
 }
 
 impl core::fmt::Debug for PersistedSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         const REDACTED: &str = "<redacted>";
-        f.debug_struct("PersistedSession")
-            .field("public_key_hex", &self.public_key_hex)
-            .field("method", &self.method)
-            // A public field decoded from localStorage: nothing enforces that it is secret-free.
-            .field("bunker_uri", &self.bunker_uri.as_ref().map(|_| REDACTED))
-            .field(
-                "bunker_client_secret_hex",
-                &self.bunker_client_secret_hex.as_ref().map(|_| REDACTED),
-            )
-            .field("passkey_credential_id", &self.passkey_credential_id)
-            .field("ncryptsec", &self.ncryptsec.as_ref().map(|_| REDACTED))
-            .finish()
-    }
-}
-
-/// Which login method was used to establish a [`PersistedSession`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum PersistedMethod {
-    /// NIP-07 browser extension.
-    Extension,
-    /// NIP-46 remote bunker.
-    Bunker,
-    /// WebAuthn passkey.
-    Passkey,
-    /// Read-only public key.
-    ReadOnly,
-    /// NIP-49 ncryptsec. Restores only with its password.
-    Ncryptsec,
-}
-
-impl PersistedMethod {
-    pub(crate) const fn login_method(&self) -> LoginMethod {
+        let mut out = f.debug_struct(match self {
+            Self::Extension { .. } => "Extension",
+            Self::Bunker { .. } => "Bunker",
+            Self::Passkey { .. } => "Passkey",
+            Self::ReadOnly { .. } => "ReadOnly",
+            Self::Ncryptsec { .. } => "Ncryptsec",
+        });
+        out.field("public_key", &self.public_key().to_hex());
         match self {
-            Self::Extension => LoginMethod::Extension,
-            Self::Bunker => LoginMethod::Bunker,
-            Self::Passkey => LoginMethod::Passkey,
-            Self::ReadOnly => LoginMethod::ReadOnly,
-            Self::Ncryptsec => LoginMethod::Ncryptsec,
+            Self::Bunker { .. } => out
+                .field("uri", &REDACTED)
+                .field("client_secret_hex", &REDACTED),
+            Self::Passkey { credential_id, .. } => out.field("credential_id", credential_id),
+            Self::Ncryptsec { .. } => out.field("ncryptsec", &REDACTED),
+            Self::Extension { .. } | Self::ReadOnly { .. } => &mut out,
         }
+        .finish()
     }
 }
 
@@ -512,9 +540,8 @@ pub enum NostrAuthError {
     ExtensionTimeout,
     /// A public key could not be parsed or is not on the curve.
     ///
-    /// As `NostrAuthContext::restore_error` it has two causes, told apart only by text, which is
-    /// not API: stored data that can never restore, or an extension currently returning no valid
-    /// key, where the same session restores once fixed. It does not prove the session is dead.
+    /// As `NostrAuthContext::restore_error` it means an extension currently returning no valid
+    /// key: the same session restores once that is fixed.
     #[error("Invalid public key format: {0}")]
     InvalidPublicKey(String),
     /// A 64-character hex key was pasted where only `npub` or `nprofile` is accepted.
@@ -629,34 +656,71 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
     fn persisted_session_debug_redacts_secrets() {
         const SENTINEL: &str = "SENTINELSECRET";
-        let full = PersistedSession {
-            public_key_hex: "ab".repeat(32),
-            method: PersistedMethod::Bunker,
-            bunker_uri: Some(format!("bunker://x?secret={SENTINEL}")),
-            bunker_client_secret_hex: Some(SENTINEL.to_owned()),
-            passkey_credential_id: Some("credential".to_owned()),
-            ncryptsec: Some(format!("ncryptsec1{SENTINEL}")),
-        };
-        for text in [format!("{full:?}"), format!("{full:#?}")] {
-            assert!(!text.contains(SENTINEL), "{text}");
-            assert_eq!(text.matches("<redacted>").count(), 3, "{text}");
-            assert!(text.contains(&"ab".repeat(32)), "{text}");
-            assert!(text.contains("Bunker"), "{text}");
-            assert!(text.contains("credential"), "{text}");
+        let public_key = Keys::generate().public_key();
+        let hex = public_key.to_hex();
+        let cases = [
+            PersistedSession::Bunker {
+                public_key,
+                uri: format!("bunker://x?secret={SENTINEL}"),
+                client_secret_hex: SENTINEL.to_owned(),
+            },
+            PersistedSession::Ncryptsec {
+                public_key,
+                ncryptsec: format!("ncryptsec1{SENTINEL}"),
+            },
+        ];
+        for (session, redacted) in cases.into_iter().zip([2, 1]) {
+            for text in [format!("{session:?}"), format!("{session:#?}")] {
+                assert!(!text.contains(SENTINEL), "{text}");
+                assert_eq!(text.matches("<redacted>").count(), redacted, "{text}");
+                assert!(text.contains(&hex), "{text}");
+            }
         }
-        assert!(format!("{full:?}").contains(r#"bunker_uri: Some("<redacted>")"#));
-        let empty = PersistedSession {
-            bunker_uri: None,
-            bunker_client_secret_hex: None,
-            ncryptsec: None,
-            ..full
+        let passkey = PersistedSession::Passkey {
+            public_key,
+            credential_id: "credential".to_owned(),
         };
-        let text = format!("{empty:?}");
-        assert!(text.contains("bunker_uri: None"), "{text}");
-        assert!(text.contains("bunker_client_secret_hex: None"), "{text}");
-        assert!(text.contains("ncryptsec: None"), "{text}");
+        assert!(format!("{passkey:?}").contains("credential"));
+        let json = serde_json::to_string(&passkey).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PersistedSession>(&json).unwrap(),
+            passkey
+        );
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+    fn persisted_session_decode_refuses_invalid_states() {
+        const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+        const OFF_CURVE: &str = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34";
+        let decode = |json: String| serde_json::from_str::<PersistedSession>(&json).ok();
+        let read_only = |key: &str| format!(r#"{{"method":"ReadOnly","public_key":"{key}"}}"#);
+        assert_eq!(
+            decode(read_only(USER)),
+            Some(PersistedSession::ReadOnly {
+                public_key: PublicKey::from_hex(USER).unwrap()
+            })
+        );
+        assert_eq!(decode(read_only(OFF_CURVE)), None);
+        assert_eq!(decode(read_only("zz")), None);
+        assert_eq!(
+            decode(r#"{"method":"Bunker","public_key":"x"}"#.to_owned()),
+            None
+        );
+        let missing = [
+            r#"{"method":"Bunker","public_key":"K","client_secret_hex":"cc"}"#,
+            r#"{"method":"Bunker","public_key":"K","uri":"bunker://bb"}"#,
+            r#"{"method":"Passkey","public_key":"K"}"#,
+            r#"{"method":"Ncryptsec","public_key":"K"}"#,
+            r#"{"method":"Unknown","public_key":"K"}"#,
+            r#"{"public_key":"K"}"#,
+        ];
+        for json in missing {
+            assert_eq!(decode(json.replace('K', USER)), None, "{json}");
+        }
     }
 
     const CRYPTSEC: &str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p";
@@ -671,12 +735,13 @@ mod tests {
         use crate::signers::RawKeySession;
         let auth = AuthResult::Ncryptsec(RawKeySession::from_ncryptsec(CRYPTSEC, "nostr").unwrap());
         let saved = auth.to_persisted_session().unwrap();
-        assert_eq!(saved.method, PersistedMethod::Ncryptsec);
-        assert_eq!(saved.ncryptsec.as_deref(), Some(CRYPTSEC));
-        assert_eq!(saved.public_key_hex, CRYPTSEC_PUBKEY);
-        assert!(saved.bunker_uri.is_none());
-        assert!(saved.bunker_client_secret_hex.is_none());
-        assert!(saved.passkey_credential_id.is_none());
+        assert_eq!(
+            saved,
+            PersistedSession::Ncryptsec {
+                public_key: PublicKey::from_hex(CRYPTSEC_PUBKEY).unwrap(),
+                ncryptsec: CRYPTSEC.to_owned(),
+            }
+        );
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains(CRYPTSEC_SECRET_HEX), "{json}");
         assert!(!json.contains("nostr\""), "{json}");
