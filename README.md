@@ -96,8 +96,36 @@ fn Home() -> impl IntoView {
 | `restore_error` | Why the saved session did not restore. Untrusted display text |
 | `show_login` | Opens the modal, or restores a saved passkey. With a saved ncryptsec it opens a password-only unlock step. Call it from a click handler |
 | `logout` | Logs out, deletes the saved session, closes the modal and ends a bunker session for good |
+| `login` | `Callback<AuthResult>`: installs a session you built with the public signer types, saves it and closes the modal, as a login in the modal does. See [Your own login UI](#your-own-login-ui) |
 
 The full contracts are on [docs.rs](https://docs.rs/leptos-nostr-auth).
+
+## Your own login UI
+
+An app with its own dialog or design system can skip the modal. Build the session with a signer
+type, such as `PasskeySession::create`, and hand it to `login`:
+
+```rust,no_run
+use leptos::{prelude::*, task::spawn_local};
+use leptos_nostr_auth::{AuthResult, PasskeySession, use_nostr_auth};
+
+#[component]
+fn MyLogin() -> impl IntoView {
+    let auth = use_nostr_auth();
+    view! {
+        <button on:click=move |_| {
+            spawn_local(async move {
+                if let Ok(session) = PasskeySession::authenticate("example.com", None).await {
+                    auth.login.run(AuthResult::Passkey(session));
+                }
+            });
+        }>"Sign in"</button>
+    }
+}
+```
+
+`login` ends a restore in flight, saves the session by the same rules as the modal (see
+[Session restore](#session-restore)) and replaces the previous session.
 
 ## Using the session
 

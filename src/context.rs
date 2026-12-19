@@ -89,6 +89,15 @@ pub struct NostrAuthContext {
     /// for good, including for clones kept elsewhere. It also closes the login modal and cancels a
     /// login in it.
     pub logout: Callback<()>,
+    /// Install a session you built yourself, for a host with its own login UI: from
+    /// [`PasskeySession::create`](crate::PasskeySession::create), a `bunker://` connect, an
+    /// extension, or any other [`AuthResult`].
+    ///
+    /// It does what a login in the modal does: ends a restore in flight, saves the session under
+    /// [`NostrAuthConfig::storage_key`] by the rules in [`NostrAuthProvider`], replaces and closes
+    /// the previous session, and closes the modal. Its result is dropped without a trace if the
+    /// provider is gone.
+    pub login: Callback<AuthResult>,
 }
 
 fn replace_auth(
@@ -465,20 +474,7 @@ pub fn NostrAuthProvider(
         replace_auth(auth, set_auth, None);
     });
 
-    provide_context(NostrAuthContext {
-        auth: auth.into(),
-        public_key,
-        npub,
-        is_authenticated,
-        is_restoring: restoring.into(),
-        has_saved_session,
-        locked_session,
-        restore_error: restore_error.into(),
-        show_login,
-        logout,
-    });
-
-    let on_auth_callback = Callback::new(move |result: AuthResult| {
+    let login = Callback::new(move |result: AuthResult| {
         debug!(
             method = result.method_name(),
             pubkey = %result.public_key(),
@@ -515,6 +511,20 @@ pub fn NostrAuthProvider(
         set_show_modal.set(false);
     });
 
+    provide_context(NostrAuthContext {
+        auth: auth.into(),
+        public_key,
+        npub,
+        is_authenticated,
+        is_restoring: restoring.into(),
+        has_saved_session,
+        locked_session,
+        restore_error: restore_error.into(),
+        show_login,
+        logout,
+        login,
+    });
+
     let on_close_callback = Callback::new(move |(): ()| {
         debug!("login modal closed");
         set_show_modal.set(false);
@@ -538,7 +548,7 @@ pub fn NostrAuthProvider(
         <Provider value=link>
             <NostrAuthModal
                 open=Signal::from(show_modal)
-                on_auth=on_auth_callback
+                on_auth=login
                 on_close=on_close_callback
                 config=cfg.get_value()
             />
@@ -626,6 +636,50 @@ mod tests {
                 session
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "ssr")]
+#[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+mod headless {
+    use super::*;
+    use crate::signers::ReadOnlyHandle;
+
+    const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+
+    #[component]
+    fn Probe(out: StoredValue<Option<NostrAuthContext>>) -> impl IntoView {
+        out.set_value(Some(use_nostr_auth()));
+    }
+
+    fn mounted() -> (Owner, NostrAuthContext) {
+        let owner = Owner::new();
+        let ctx = owner.with(|| {
+            let out = StoredValue::new(None);
+            let _ = view! { <NostrAuthProvider><Probe out=out /></NostrAuthProvider> };
+            out.get_value().unwrap()
+        });
+        (owner, ctx)
+    }
+
+    fn read_only() -> AuthResult {
+        AuthResult::ReadOnly(ReadOnlyHandle {
+            public_key: nostr::key::PublicKey::from_hex(USER).unwrap(),
+        })
+    }
+
+    #[test]
+    fn login_installs_the_session_and_logout_removes_it() {
+        let (owner, ctx) = mounted();
+        owner.with(|| {
+            assert!(!ctx.is_authenticated.get_untracked());
+            ctx.login.run(read_only());
+            assert!(ctx.is_authenticated.get_untracked());
+            assert_eq!(ctx.public_key.get_untracked().unwrap().to_hex(), USER);
+            ctx.logout.run(());
+            assert!(!ctx.is_authenticated.get_untracked());
+        });
     }
 }
 
