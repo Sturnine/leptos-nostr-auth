@@ -35,7 +35,7 @@ impl AsyncGetPublicKey for AuthResult {
     }
 }
 
-/// Signs through [`AuthResult::sign_event`]. A read-only session returns
+/// Signs through [`AuthResult::sign`]. A read-only session returns
 /// [`NostrAuthError::SigningFailed`], and a closed bunker session returns
 /// [`NostrAuthError::BunkerSessionClosed`].
 ///

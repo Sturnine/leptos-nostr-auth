@@ -27,7 +27,7 @@ Rust 1.89 or later. Enable one render mode:
 ```toml
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
-leptos-nostr-auth = { version = "0.3", features = ["csr"] }
+leptos-nostr-auth = { version = "0.5", features = ["csr"] }
 js-sys = "0.3" # only for the timestamp in the signing example
 ```
 
@@ -169,8 +169,8 @@ fn PostButton() -> impl IntoView {
 }
 ```
 
-- `sign_event(&json)` is the same with JSON in and out. The request needs `kind`, `tags`, `content`
-  and `created_at`. A missing `pubkey` is filled in, and a different one is refused.
+- `sign(unsigned)` takes and returns the typed `UnsignedEvent` and `Event`. A request whose `pubkey`
+  is not the session key is refused.
 - Events from an extension or bunker are verified. Another key is `SignerKeyMismatch`, usually an
   account switch in the extension, reported after its own signing prompt. The session stays logged
   in, so switching back makes it work again. Any other altered or invalid event is `SigningFailed`.
@@ -320,7 +320,7 @@ platform, security key or another device.
   each mounted modal shows the same link. With none mounted the request fails at its timeout with
   `BunkerAuthRequired`. With a link, a request
   waits an extra 300 s. The longest call bounds are on `bunker_timeout_secs` on docs.rs.
-- A bunker request over 65,535 bytes, or one whose answer would be (a `sign_event` within 1 KiB of
+- A bunker request over 65,535 bytes, or one whose answer would be (a signing request within 1 KiB of
   that), fails at once and is not sent, and so does a `nip44_encrypt` or `nip44_decrypt` of a
   message over 40,960 bytes: longer NIP-44 messages need its extended length prefix, which older
   signers cannot read. A dismissed approval link ends its wait at the deadline with
@@ -345,8 +345,7 @@ let config = NostrAuthConfig {
 };
 ```
 
-`ncryptsec_worker_url` defaults to `None`: the app then decrypts on the main thread exactly as
-before. Nothing is tried by default. The URL needs:
+`ncryptsec_worker_url` defaults to `None`, which decrypts on the main thread. The URL needs:
 
 - An absolute same-origin path, including any public URL prefix.
 - Module workers: Chrome 80, Safari 15, Firefox 114 or later. In older browsers `ncryptsec` cannot
@@ -437,8 +436,7 @@ This happens only with `ncryptsec_worker_url` set, when the worker died after th
 (an `error` event mid-decrypt, usually out of memory at `log_n` 17 to 18) or sent a malformed
 reply.
 
-There is no main-thread retry: the same allocation on the main thread would abort the whole app,
-and would grow the page's memory for good. The modal shows "Decrypting stopped before it finished,
+There is no main-thread retry: the same allocation there would abort the whole app. The modal shows "Decrypting stopped before it finished,
 most likely for lack of memory. Close other tabs and try again, or use another login method." and
 keeps the `ncryptsec` field. Users can close tabs and retry, or use another method. Key owners can
 re-encrypt with a lower `log_n`. Match the variant, not the text.
@@ -465,7 +463,7 @@ What is saved per method, besides the public key:
 
 - **A failed restore keeps the session.** The user is logged out, `restore_error` says why, and
   restore is tried again on the next load. Only `logout`, `forget_saved_session` or a login as a
-  different identity removes it. So show a "forget saved session" button when `has_saved_session` is true and
+  different identity removes it. Show a "forget saved session" button when `has_saved_session` is true and
   `is_authenticated` is false, as in the quick start.
 - **Offer "Unlock" when `locked_session` is `Some`.** Call `show_login` from it, as in the quick
   start, and keep "Forget saved session" beside it in every case. A saved ncryptsec otherwise
@@ -567,7 +565,7 @@ view! {
 ## Raw nsec paste
 
 ```toml
-leptos-nostr-auth = { version = "0.3", features = ["csr", "insecure_nsec_input"] }
+leptos-nostr-auth = { version = "0.5", features = ["csr", "insecure_nsec_input"] }
 ```
 
 The feature alone shows nothing: add `LoginMethod::RawNsec` to `allowed_methods` too. The user
@@ -599,16 +597,15 @@ pasted key. Prefer an extension or a bunker, which keep the key out of the page.
 
 ### What is wiped, and what is not
 
-Wiped: the copies the modal reads from its secret fields on submit (nothing is read while typing), the `ncryptsec` copy an encrypted-key session keeps for
-saving, the passkey PRF bytes, and the key inside `Keys` on
-drop (`nostr`'s best-effort `non_secure_erase`). With the `ncryptsec` worker, the password, the
+Wiped: the copies the modal reads from its secret fields on submit (nothing is read while typing),
+the `ncryptsec` copy an encrypted-key session keeps for saving, the passkey PRF bytes, and the key
+inside `Keys` on drop (`nostr`'s best-effort `non_secure_erase`). With the `ncryptsec` worker, the password, the
 encrypted payload and the decrypted key cross to and from the worker only as transferred byte
 buffers. The worker zero-fills the inputs it receives, the main thread zero-fills the returned
 key, and the outgoing buffers are detached by the transfer (zero-filled only if posting fails).
 
-Not wiped: browser strings (the input's DOM value, the credential's
-`ArrayBuffer`), the passkey hash state, scrypt's buffers (one allows cheap
-password guessing from a memory read), the worker's memory (scrypt's buffers and its key copies:
+Not wiped: browser strings (the input's DOM value, the credential's `ArrayBuffer`), the passkey
+hash state, scrypt's buffers (one allows cheap password guessing from a memory read), the worker's memory (scrypt's buffers and its key copies:
 released when the worker is terminated, not wiped), copies the compiler made, the bunker one-time
 secret inside `nostr`'s parser, the bunker pairing key's hex strings and localStorage copy, NIP-44
 keys and plaintext on key sessions, and every clone you hold.
@@ -659,9 +656,7 @@ bulk-memory instructions.
   worker too.
 - Without the worker, scrypt blocks the main thread for that time, and wasm memory grows for good,
   by 64 MiB at `log_n = 16` and 256 MiB at 18. On a low-memory phone that can abort the app.
-- With `ncryptsec_worker_url` set (see
-  [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread)), neither
-  happens.
+- With `ncryptsec_worker_url` set, neither happens.
 
 ## Examples
 
@@ -671,77 +666,6 @@ Run inside `nix develop`, then open `http://localhost:3000`:
 |---|---|---|
 | [`basic-csr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/basic-csr) | CSR with Trunk, signing | `cd examples/basic-csr && trunk serve` |
 | [`with-axum-ssr`](https://github.com/Sturnine/leptos-nostr-auth/tree/main/examples/with-axum-ssr) | SSR and hydration with cargo-leptos and Axum, a strict CSP | `cd examples/with-axum-ssr && cargo leptos serve` |
-
-## Upgrading from 0.4
-
-- `NostrAuthConfig` gained `strings`, so struct literals that list every field need
-  `..Default::default()`. The default is the English the modal always showed.
-- Busy buttons are no longer `disabled`: they keep their label, carry `aria-busy="true"`, and the
-  busy text is in a `[data-nostr-status]` element beside them. A spinner is `aria-hidden` with no
-  `aria-label`, so a selector such as `span[aria-label]` no longer matches it; use
-  `[data-nostr-spinner]`. A `:disabled` style for these buttons now needs `[aria-busy="true"]`.
-- The modal's backdrop is now a `<dialog data-nostr-backdrop>` and `[data-nostr-modal]` is a plain
-  `div` inside it, without `role="dialog"` or `aria-modal`; the `<dialog>` carries the label. A
-  stylesheet that sized the old backdrop `div` needs the resets under [Styling](#styling), and a
-  selector such as `div[data-nostr-backdrop]` or `[role="dialog"]` no longer matches.
-- With `ncryptsec_worker_url` set, a worker that does not start is now
-  `NostrAuthError::NcryptsecWorkerFailed` instead of a decrypt on the main thread. Check that the
-  URL serves the worker (see [`NcryptsecWorkerFailed`](#ncryptsecworkerfailed)).
-- The crate never writes to the console. Errors are returned, and a failed restore is in
-  `restore_error` as before. To see each step, see [Debugging](#debugging).
-- Sessions saved by 0.4 use the old JSON shape and now read as nothing stored, so users sign in
-  again once after upgrading. A 0.4 record, which can hold a bunker pairing key or an ncryptsec,
-  stays in localStorage, unread and with no Forget button, until the next login that saves a
-  session, or a logout.
-- `PersistedSession` is now an enum with one variant per login method, and `PersistedMethod` is
-  removed.
-- A saved session is read from storage when a login or a restore lands, not from a copy made at
-  mount, so two providers sharing a storage key no longer act on a stale value. The stored record
-  is no longer rewritten on load.
-
-## Upgrading from 0.3
-
-What breaks:
-
-- `NostrAuthConfig` gained `bunker_perms`, so struct literals that list every field need
-  `..Default::default()`. The default requests the same permissions as before.
-- A relay that refuses a bunker request is now `BunkerRelayRefused { reason }`, not
-  `BunkerConnectionFailed`. Match it, and treat `reason` as untrusted relay text.
-- Read-only sign-in refuses a 64-character hex key, which 0.3 accepted. Paste an `npub` or
-  `nprofile` (`HexPublicKey`).
-- `LoginMethod::all()` lists `Ncryptsec` before `ReadOnly`. The modal fixes the order it shows, so
-  `allowed_methods` only picks which methods appear.
-- A bunker request over the size limits now fails at once and is not sent (see
-  [Bunkers](#bunkers-nip-46)).
-
-## Upgrading from 0.1
-
-The changes most apps hit:
-
-- Rust 1.89 or later. Keys are `nostr` 0.45 types, from `leptos_nostr_auth::nostr`.
-- `PasskeySession::authenticate(rp_id, credential_id)` takes `rp_id` first. `nip44_*` on
-  `Nip07Handle` and `BunkerSession` take `&PublicKey`, not hex.
-- `NostrAuthModal`'s `on_auth` and `on_close` take closures. A `Callback::new(|x| …)` there now
-  needs its type written: `|x: AuthResult|`, `|(): ()|`.
-- A failed restore keeps the saved session. Add the forget button and stop hiding login behind
-  `is_restoring`.
-- Logout or a new login ends a bunker session for good, including clones you kept
-  (`BunkerSessionClosed`).
-- Raw `nsec` paste also needs `LoginMethod::RawNsec` in `allowed_methods`.
-- Bunker `ws://` relays are refused except on localhost and, on a `.onion` or `.i2p` page, relays of that
-  same overlay, and `ncryptsec` keys with `log_n` above 18
-  are refused (`InvalidNcryptsec`): "this key's scrypt cost (log_n 19) is above the supported
-  maximum of 18; re-encrypt it with a lower log_n".
-- `NostrAuthConfig` gained `ncryptsec_worker_url`, so struct literals that list every field need
-  `..Default::default()`. Until you set up the worker, `ncryptsec` decryption stays on the main
-  thread (see
-  [Decrypting `ncryptsec` off the main thread](#decrypting-ncryptsec-off-the-main-thread)).
-- On wasm, `EventBuilder` needs a time provider (see [Using the session](#using-the-session)).
-- CSS: `data-nostr-icon-amber` (with the Amber button) and `[data-nostr-restoring]` (with the
-  built-in restore indicator) are gone. Style the new `[data-nostr-auth-prompt]`.
-
-The full list, with breaking changes marked, is in
-[CHANGELOG.md](https://github.com/Sturnine/leptos-nostr-auth/blob/main/CHANGELOG.md).
 
 ## Development
 

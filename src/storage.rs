@@ -1262,13 +1262,19 @@ mod tampered_bunker {
         let signer = fake_signer(
             remote,
             client.public_key(),
-            Answers::Forges(user, forge),
+            Answers::Forges(user.clone(), forge),
             Log::default(),
         );
         let body = async {
             let session = bunker(restore_session(&stored, 2).await);
-            let event = r#"{"kind":1,"content":"hi","tags":[["t","a"]],"created_at":1700000000}"#;
-            session.sign_event(event).await.unwrap_err()
+            let event = UnsignedEvent::new(
+                user.public_key(),
+                Timestamp::from_secs(1_700_000_000),
+                Kind::TextNote,
+                [Tag::hashtag("a")],
+                "hi",
+            );
+            session.sign(event).await.unwrap_err()
         };
         futures::pin_mut!(signer, body);
         match futures::future::select(body, signer).await {
@@ -1328,7 +1334,7 @@ mod tampered_bunker {
         );
     }
 
-    // The RPC layer rejects non-event JSON before `checked_event` sees it.
+    // The RPC layer rejects non-event JSON before `checked` sees it.
     #[wasm_bindgen_test]
     async fn bunker_reply_that_is_not_an_event_is_refused() {
         let err = forged_reply(|_, _| "not an event".to_owned()).await;

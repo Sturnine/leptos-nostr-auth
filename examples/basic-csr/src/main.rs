@@ -131,12 +131,12 @@ fn SignDemo() -> impl IntoView {
             class="btn"
             on:click=move |_| {
                 if let Some(auth_result) = auth.auth.get_untracked() {
-                    let event_json = test_event(auth_result.public_key()).as_json();
+                    let unsigned = test_event(auth_result.public_key());
                     set_sign_output.set("Signing…".into());
                     wasm_bindgen_futures::spawn_local(async move {
-                        let output = match auth_result.sign_event(&event_json).await {
+                        let output = match auth_result.sign(unsigned).await {
                             Ok(signed) => {
-                                let preview: String = signed.chars().take(80).collect();
+                                let preview: String = signed.as_json().chars().take(80).collect();
                                 format!("Signed: {preview}…")
                             }
                             Err(e) => format!("Error: {e}"),

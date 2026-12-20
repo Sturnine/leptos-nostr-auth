@@ -152,12 +152,7 @@ impl RawKeySession {
     /// # Errors
     ///
     /// Returns an error if signing fails.
-    pub fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        let unsigned = super::prepare(event_json, self.keys.public_key())?;
-        self.sign(unsigned).map(|event| event.as_json())
-    }
-
-    pub(crate) fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    pub fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
         super::sign_with_keys(&self.keys, unsigned)
     }
 
@@ -204,7 +199,6 @@ impl RawKeySession {
 mod tests {
     use super::*;
     use crate::types::AuthResult;
-    use nostr::event::Event;
     use nostr::nips::nip19::ToBech32;
 
     // The NIP-49 spec test vector.
@@ -335,21 +329,14 @@ mod tests {
     #[test]
     fn raw_key_signing_verifies() {
         let s = RawKeySession::from_ncryptsec(CRYPTSEC, "nostr").unwrap();
-        let unsigned = format!(
-            r#"{{"pubkey":"{CRYPTSEC_PUBKEY}","created_at":1700000000,"kind":1,"tags":[],"content":"hi"}}"#
-        );
-        let signed = s.sign_event(&unsigned).unwrap();
-        Event::from_json(signed).unwrap().verify().unwrap();
+        let unsigned = crate::signers::signer_traits::tests::unsigned(s.public_key);
+        s.sign(unsigned).unwrap().verify().unwrap();
     }
 
     #[test]
-    fn raw_key_rejects_malformed_json_and_names_method() {
+    fn raw_key_names_method() {
         let keys = Keys::generate();
         let s = RawKeySession::for_tests(keys);
-        assert!(matches!(
-            s.sign_event("{"),
-            Err(NostrAuthError::Serialization(_))
-        ));
         assert_eq!(AuthResult::Ncryptsec(s).method_name(), "Encrypted Key");
     }
 
@@ -358,12 +345,8 @@ mod tests {
     fn nsec_import_signs_and_verifies() {
         let hex = "0000000000000000000000000000000000000000000000000000000000000001";
         let s = RawKeySession::from_nsec_or_hex(hex).unwrap();
-        let unsigned = format!(
-            r#"{{"pubkey":"{}","created_at":1700000000,"kind":1,"tags":[],"content":"hi"}}"#,
-            s.public_key.to_hex()
-        );
-        let signed = s.sign_event(&unsigned).unwrap();
-        Event::from_json(signed).unwrap().verify().unwrap();
+        let unsigned = crate::signers::signer_traits::tests::unsigned(s.public_key);
+        s.sign(unsigned).unwrap().verify().unwrap();
     }
 }
 

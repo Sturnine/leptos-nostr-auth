@@ -4,7 +4,6 @@ use nostr::nips::nip19::ToBech32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::signers::prepare;
 use crate::signers::{BunkerSession, Nip07Handle, PasskeySession, RawKeySession, ReadOnlyHandle};
 
 /// Result of a successful authentication attempt.
@@ -52,14 +51,12 @@ impl AuthResult {
     /// All backends present a uniform async interface. Key sessions (Passkey, Ncryptsec, `RawNsec`)
     /// return without suspending.
     ///
-    /// `event_json` must carry `kind`, `tags`, `content` and `created_at`, on every method; a
-    /// missing or invalid one is [`NostrAuthError::Serialization`]. An absent `pubkey` is filled in
-    /// with the session key. A `pubkey` that differs from it, or an `id` that does not match the
-    /// fields, is refused before anything reaches a signer.
+    /// The request's `pubkey` must be the session key and an `id`, if set, must match its fields;
+    /// otherwise it is refused before anything reaches a signer.
     ///
     /// An event from an extension or bunker is returned only if its `pubkey` is the session key, its
     /// `kind`, `tags` (in order), `content` and `created_at` equal the request, and its id and
-    /// signature verify. The returned JSON is that verified event, without any extra fields the
+    /// signature verify. The returned event is that verified event, without any extra fields the
     /// signer added. A return that is not a full event, such as an object holding only `sig`, is
     /// refused, never completed from the request.
     ///
@@ -79,21 +76,11 @@ impl AuthResult {
     /// another key returns [`NostrAuthError::SignerKeyMismatch`], usually after an account switch
     /// in the extension. A missing `window.nostr` or `signEvent` returns
     /// [`NostrAuthError::ExtensionNotFound`]. Other refused requests and returns are
-    /// [`NostrAuthError::SigningFailed`], and malformed input is
-    /// [`NostrAuthError::Serialization`]. A bunker relay that refuses the request is
+    /// [`NostrAuthError::SigningFailed`]. A bunker relay that refuses the request is
     /// [`NostrAuthError::BunkerRelayRefused`], and a bunker request too large to send is
     /// [`NostrAuthError::SigningFailed`]. Match the variant, not the text.
-    pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        debug!(method = self.method_name(), "auth: sign_event requested");
-        if matches!(self, Self::ReadOnly(_)) {
-            return Err(read_only_refusal());
-        }
-        let unsigned = prepare(event_json, self.public_key())?;
-        self.sign(unsigned).await.map(|event| event.as_json())
-    }
-
-    /// [`sign_event`](Self::sign_event) for a typed request, returning the typed event.
-    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    pub async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+        debug!(method = self.method_name(), "auth: sign requested");
         match self {
             Self::Extension(h) => h.sign(unsigned).await,
             Self::Bunker(s) => s.sign(unsigned).await,
