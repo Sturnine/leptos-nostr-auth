@@ -221,7 +221,7 @@ mod imp {
         }
     }
 
-    /// A value that cannot be stringified has no text, which `checked_event` refuses without
+    /// A value that cannot be stringified has no text, which `parse_returned` refuses without
     /// quoting anything from JS.
     pub(super) async fn sign(
         handle: &Nip07Handle,
