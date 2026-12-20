@@ -434,7 +434,7 @@ impl LoginMethod {
 }
 
 macro_rules! strings {
-    ($($name:ident = $default:literal,)*) => {
+    ($($name:ident = $default:literal,)* ; $($gname:ident = $gdefault:literal,)*) => {
         /// Every sentence and label the modal shows, for a host that words them itself or
         /// translates them. [`Default`] is the English the modal shipped with.
         ///
@@ -450,11 +450,22 @@ macro_rules! strings {
                 #[doc = concat!("Default: \"", $default, "\"")]
                 pub $name: String,
             )*
+            $(
+                #[cfg(feature = "insecure_nsec_input")]
+                #[doc = concat!("Default: \"", $gdefault, "\"")]
+                pub $gname: String,
+            )*
         }
 
         impl Default for NostrAuthStrings {
             fn default() -> Self {
-                Self { $($name: $default.to_owned(),)* }
+                Self {
+                    $($name: $default.to_owned(),)*
+                    $(
+                        #[cfg(feature = "insecure_nsec_input")]
+                        $gname: $gdefault.to_owned(),
+                    )*
+                }
             }
         }
     };
@@ -468,26 +479,22 @@ strings! {
     title_read_only = "Read-Only Access",
     title_ncryptsec = "Encrypted Key",
     title_unlock = "Unlock your key",
-    title_secret_key = "Secret Key",
     back_label = "Back to login methods",
     close_label = "Close login modal",
     login_with = "Login with {method}",
     recommended = "Recommended",
     more_options = "More options",
-    advanced = "Advanced",
     method_passkey = "Passkey",
     method_extension = "Browser Extension",
     method_bunker = "Nostr Connect",
     method_ncryptsec = "Encrypted Key",
     method_read_only = "Read-Only",
-    method_secret_key = "Secret Key",
     subtitle_passkey_apple = "Face ID, Touch ID or a security key",
     subtitle_passkey_other = "Windows Hello · Android biometric",
     subtitle_extension = "Alby, nos2x, Nostr KeyX, and more",
     subtitle_bunker = "Paste a bunker:// URI from nsecBunker or Amber",
     subtitle_ncryptsec = "Decrypt an ncryptsec1... key with your password",
     subtitle_read_only = "Paste an npub — browse without posting",
-    subtitle_secret_key = "⚠️ Paste nsec — not recommended for web use",
     cancel = "Cancel",
     try_again = "Try again",
     choose_another_method = "Choose a different method",
@@ -532,6 +539,11 @@ strings! {
     approval_dialog_label = "Approve a pending request",
     dismiss_label = "Dismiss approval link",
     dismiss = "Dismiss",
+    ;
+    advanced = "Advanced",
+    title_secret_key = "Secret Key",
+    method_secret_key = "Secret Key",
+    subtitle_secret_key = "⚠️ Paste nsec — not recommended for web use",
     nsec_warn_heading = "⚠️ This is not recommended",
     nsec_risk_script = "Any malicious script on this page can steal your key",
     nsec_risk_clipboard = "Your clipboard may be monitored",
