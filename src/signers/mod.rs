@@ -9,7 +9,6 @@ const NOT_ON_SERVER: &str = "not available on server";
 #[cfg(not(feature = "ssr"))]
 mod browser;
 mod event_contract;
-pub(crate) use event_contract::prepare;
 mod ncryptsec_worker;
 mod nip07;
 mod nip46;
@@ -214,11 +213,11 @@ mod server_tests {
         let peer = Keys::generate().public_key();
         assert_send(Nip07Handle::get_public_key());
         assert_send(Nip07Handle::get_public_key_within(1));
-        assert_send(h.sign_event("{}"));
+        assert_send(h.sign(signer_traits::tests::unsigned(h.public_key)));
         assert_send(h.nip44_encrypt(&peer, "b"));
         assert_send(h.nip44_decrypt(&peer, "b"));
         assert_send(BunkerSession::connect("bunker://x", 1));
-        assert_send(s.sign_event("{}"));
+        assert_send(s.sign(signer_traits::tests::unsigned(s.public_key)));
         assert_send(s.nip44_encrypt(&peer, "b"));
         assert_send(s.nip44_decrypt(&peer, "b"));
         assert_send(RawKeySession::from_ncryptsec_off_thread("x", "y", None));
@@ -227,7 +226,7 @@ mod server_tests {
         let auth = AuthResult::Extension(h);
         assert_send(auth.get_public_key_async());
         assert_send(auth.sign_event_async(signer_traits::tests::unsigned(auth.public_key())));
-        assert_send(auth.sign_event("{}"));
+        assert_send(auth.sign(signer_traits::tests::unsigned(auth.public_key())));
         assert_send(auth.nip44_encrypt(&peer, "b"));
         assert_send(auth.nip44_decrypt(&peer, "b"));
     }

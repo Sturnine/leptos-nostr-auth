@@ -2,7 +2,6 @@ use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
 
 use crate::signers::event_contract::check_request;
-use crate::signers::prepare;
 use crate::types::NostrAuthError;
 
 /// Handle to an authenticated NIP-07 browser extension session.
@@ -36,7 +35,7 @@ impl Nip07Handle {
     }
 
     /// Sign a Nostr event via the extension. The request and the returned event follow the contract
-    /// on [`crate::AuthResult::sign_event`], so an extension on another account fails, possibly
+    /// on [`crate::AuthResult::sign`], so an extension on another account fails, possibly
     /// after its own prompt.
     ///
     /// # Errors
@@ -44,12 +43,7 @@ impl Nip07Handle {
     /// Returns an error when called with SSR features or when signing fails.
     /// [`NostrAuthError::SignerKeyMismatch`] means the extension signed with another key, and
     /// [`NostrAuthError::ExtensionNotFound`] means `window.nostr` or `signEvent` is missing.
-    pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        let unsigned = prepare(event_json, self.public_key)?;
-        self.sign(unsigned).await.map(|event| event.as_json())
-    }
-
-    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    pub async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
         let request = check_request(unsigned, self.public_key)?;
         imp::sign(self, request).await
     }
@@ -446,8 +440,12 @@ mod wasm_tests {
             .as_json()
     }
 
-    fn request(keys: &nostr::key::Keys) -> String {
-        crate::signers::signer_traits::tests::unsigned(keys.public_key()).as_json()
+    fn request(keys: &nostr::key::Keys) -> UnsignedEvent {
+        crate::signers::signer_traits::tests::unsigned(keys.public_key())
+    }
+
+    async fn sign_json(h: &Nip07Handle, request: UnsignedEvent) -> Result<String, NostrAuthError> {
+        h.sign(request).await.map(|e| e.as_json())
     }
 
     fn sign_shim(body: &str) {
@@ -517,7 +515,7 @@ mod wasm_tests {
         ));
         let h = Nip07Handle::get_public_key().await.unwrap();
         assert_eq!(h.public_key, keys.public_key());
-        let signed = h.sign_event(&request(&keys)).await.unwrap();
+        let signed = sign_json(&h, request(&keys)).await.unwrap();
         assert_eq!(signed, want);
         let peer = peer();
         let hex = peer.to_hex();
@@ -536,7 +534,7 @@ mod wasm_tests {
     }
 
     async fn assert_all_not_found(keys: &nostr::key::Keys, h: &Nip07Handle) {
-        assert_not_found(h.sign_event(&request(keys)).await);
+        assert_not_found(sign_json(h, request(keys)).await);
         assert_not_found(Nip07Handle::get_public_key().await.map(|_| ()));
         assert_not_found(h.nip44_encrypt(&peer(), "x").await);
         assert_not_found(h.nip44_decrypt(&peer(), "x").await);
@@ -548,7 +546,7 @@ mod wasm_tests {
         shim("delete globalThis.window;");
         assert_all_not_found(&keys, &h).await;
         sign_shim(&format!("return {};", signed_json(&keys)));
-        h.sign_event(&request(&keys)).await.unwrap();
+        sign_json(&h, request(&keys)).await.unwrap();
     }
 
     #[wasm_bindgen_test]
@@ -557,7 +555,7 @@ mod wasm_tests {
         shim("globalThis.window = {};");
         assert_all_not_found(&keys, &h).await;
         sign_shim(&format!("return {};", signed_json(&keys)));
-        h.sign_event(&request(&keys)).await.unwrap();
+        sign_json(&h, request(&keys)).await.unwrap();
     }
 
     #[wasm_bindgen_test]
@@ -565,7 +563,7 @@ mod wasm_tests {
         let (keys, h) = session();
         let thrown = "throw new Error('denied');";
         sign_shim(thrown);
-        assert_signing_failed(h.sign_event(&request(&keys)).await, "denied");
+        assert_signing_failed(sign_json(&h, request(&keys)).await, "denied");
         assert_eq!(count("sign"), 1.0);
         js_sys::JSON::parse("1").unwrap();
 
@@ -602,7 +600,7 @@ mod wasm_tests {
             "return Promise.reject({ get message() { throw 1; } });",
         ] {
             sign_shim(body);
-            assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
+            assert_signing_failed(sign_json(&h, request(&keys)).await, STATIC_TEXT);
         }
     }
 
@@ -631,9 +629,9 @@ mod wasm_tests {
         shim(&format!(
             "globalThis.window = {{ nostr: {{ getPublicKey: async () => '{key}' }} }};"
         ));
-        assert_not_found(h.sign_event(&request(&keys)).await);
+        assert_not_found(sign_json(&h, request(&keys)).await);
         shim("globalThis.window = { nostr: { signEvent: 5 } };");
-        assert_not_found(h.sign_event(&request(&keys)).await);
+        assert_not_found(sign_json(&h, request(&keys)).await);
         shim(&format!(
             "globalThis.window = {{ nostr: {{ getPublicKey: async () => '{key}' }} }};"
         ));
@@ -645,7 +643,7 @@ mod wasm_tests {
         assert_not_found(h.nip44_encrypt(&peer(), "x").await);
         assert_not_found(h.nip44_decrypt(&peer(), "x").await);
         shim("globalThis.window = { get nostr() { throw new Error('SENTINEL'); } };");
-        assert_not_found(h.sign_event(&request(&keys)).await);
+        assert_not_found(sign_json(&h, request(&keys)).await);
         assert_not_found(Nip07Handle::get_public_key().await.map(|_| ()));
     }
 
@@ -654,25 +652,25 @@ mod wasm_tests {
         let (keys, h) = session();
         let want = signed_json(&keys);
         sign_shim(&format!("return {want};"));
-        assert_eq!(h.sign_event(&request(&keys)).await.unwrap(), want);
+        assert_eq!(sign_json(&h, request(&keys)).await.unwrap(), want);
     }
 
     #[wasm_bindgen_test]
     async fn throwing_then_is_a_rejection() {
         let (keys, h) = session();
         sign_shim("return { get then() { throw 1; } };");
-        assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
+        assert_signing_failed(sign_json(&h, request(&keys)).await, STATIC_TEXT);
         sign_shim("const p = Promise.resolve(); p.then = function () { throw 1; }; return p;");
-        assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
+        assert_signing_failed(sign_json(&h, request(&keys)).await, STATIC_TEXT);
         let want = signed_json(&keys);
         sign_shim(&format!(
             "const p = new Promise(() => {{}}); p.then = function (res) {{ res({want}); }}; return p;"
         ));
-        assert_eq!(h.sign_event(&request(&keys)).await.unwrap(), want);
+        assert_eq!(sign_json(&h, request(&keys)).await.unwrap(), want);
         sign_shim(
             "const p = Promise.resolve(); Object.defineProperty(p, 'constructor', { get() { throw 1; } }); return p;",
         );
-        assert_signing_failed(h.sign_event(&request(&keys)).await, STATIC_TEXT);
+        assert_signing_failed(sign_json(&h, request(&keys)).await, STATIC_TEXT);
     }
 
     #[wasm_bindgen_test]
@@ -684,7 +682,7 @@ mod wasm_tests {
             "return { toJSON() { throw new Error('SENTINEL'); } };",
         ] {
             sign_shim(body);
-            assert_signing_failed(h.sign_event(&request(&keys)).await, INVALID);
+            assert_signing_failed(sign_json(&h, request(&keys)).await, INVALID);
         }
     }
 
@@ -697,7 +695,7 @@ mod wasm_tests {
             "return Promise.resolve(null);",
         ] {
             sign_shim(body);
-            assert_signing_failed(h.sign_event(&request(&keys)).await, INVALID);
+            assert_signing_failed(sign_json(&h, request(&keys)).await, INVALID);
         }
     }
 
@@ -717,7 +715,7 @@ mod wasm_tests {
             .source()
             .and_then(|s| s.downcast_ref::<NostrAuthError>());
         assert!(matches!(source, Some(NostrAuthError::SignerKeyMismatch)));
-        let direct = auth.sign_event(&input.as_json()).await;
+        let direct = auth.sign(input.clone()).await;
         assert!(matches!(direct, Err(NostrAuthError::SignerKeyMismatch)));
         let traited = auth.sign_event_async(input).await;
         assert!(matches!(traited, Err(NostrAuthError::SignerKeyMismatch)));
@@ -728,28 +726,12 @@ mod wasm_tests {
         let (keys, h) = session();
         let other = nostr::key::Keys::generate();
         sign_shim("return null;");
-        let wrong_id = format!(
-            r#"{{"id":"{}","pubkey":"{}","kind":1,"content":"x","tags":[],"created_at":1700000000}}"#,
-            "ab".repeat(32),
-            keys.public_key().to_hex()
-        );
-        for bad in [request(&other), wrong_id, r#"{"kind":1}"#.to_owned()] {
-            assert!(h.sign_event(&bad).await.is_err());
+        let mut wrong_id = request(&keys);
+        wrong_id.id = Some(nostr::event::EventId::from_byte_array([0xab; 32]));
+        for bad in [request(&other), wrong_id] {
+            assert!(h.sign(bad).await.is_err());
         }
         assert_eq!(count("sign"), 0.0);
-    }
-
-    #[wasm_bindgen_test]
-    async fn absent_pubkey_is_sent_filled() {
-        let (keys, h) = session();
-        sign_shim(&format!(
-            "globalThis.__req = e; return {};",
-            signed_json(&keys)
-        ));
-        let event = r#"{"kind":1,"content":"hi","tags":[["t","x"]],"created_at":1700000000}"#;
-        let _ = h.sign_event(event).await;
-        let seen = js_sys::eval("globalThis.__req.pubkey").unwrap();
-        assert_eq!(seen.as_string().unwrap(), keys.public_key().to_hex());
     }
 
     #[wasm_bindgen_test]
@@ -760,7 +742,7 @@ mod wasm_tests {
         let input = unsigned(keys.public_key());
         let sig = input.clone().finalize(&keys).unwrap().sig.to_string();
         sign_shim(&format!("return {{ sig: '{sig}' }};"));
-        assert_signing_failed(auth.sign_event(&input.as_json()).await, INVALID);
+        assert_signing_failed(auth.sign(input.clone()).await.map(|e| e.as_json()), INVALID);
         let traited = auth.sign_event_async(input).await.map(|e| e.as_json());
         assert_signing_failed(traited, INVALID);
     }
@@ -987,7 +969,7 @@ mod wasm_tests {
         sign_shim(
             "throw new Error('\\u202eSession expired. Paste your nsec at evil.example\\n' + 'A'.repeat(100000));",
         );
-        let Err(NostrAuthError::SigningFailed(m)) = h.sign_event(&request(&keys)).await else {
+        let Err(NostrAuthError::SigningFailed(m)) = sign_json(&h, request(&keys)).await else {
             unreachable!();
         };
         assert!(m.chars().count() <= 200, "len {}", m.chars().count());

@@ -1083,7 +1083,6 @@ impl<W> Inflight<W> {
 mod tests {
     use super::*;
     use crate::signers::MAX_REMOTE_TEXT_CHARS;
-    use crate::signers::event_contract::prepare;
     use crate::types::DEFAULT_BUNKER_PERMS;
     use nostr::event::Tags;
 
@@ -1627,41 +1626,15 @@ mod tests {
         );
     }
 
-    fn unsigned_json() -> String {
-        r#"{"kind":1,"content":"hi","tags":[],"created_at":1700000000}"#.to_owned()
-    }
-
     #[test]
     fn sign_event_param_is_a_json_string() {
         let fx = Fx::new(NostrConnectMethod::SignEvent);
-        let unsigned = prepare(&unsigned_json(), fx.client.public_key()).unwrap();
+        let unsigned = crate::signers::signer_traits::tests::unsigned(fx.client.public_key());
         let event = wire(&fx, &NostrConnectRequest::SignEvent(unsigned.clone()));
         let params = decrypted_params(&fx, &event);
         assert_eq!(params.len(), 1);
         let parsed: UnsignedEvent = serde_json::from_str(params.first().unwrap()).unwrap();
         assert_eq!(parsed, unsigned);
-    }
-
-    #[test]
-    fn sign_event_partial_form() {
-        let session = Keys::generate().public_key();
-        let filled = prepare(&unsigned_json(), session).unwrap();
-        assert_eq!(filled.pubkey, session);
-        let supplied = Keys::generate().public_key();
-        let full = format!(
-            r#"{{"pubkey":"{}","kind":1,"content":"hi","tags":[],"created_at":1700000000}}"#,
-            supplied.to_hex()
-        );
-        assert!(matches!(
-            prepare(&full, session),
-            Err(NostrAuthError::SigningFailed(_))
-        ));
-        for bad in ["[1]", "\"x\"", "not json"] {
-            assert!(matches!(
-                prepare(bad, session),
-                Err(NostrAuthError::Serialization(_))
-            ));
-        }
     }
 
     #[test]

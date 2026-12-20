@@ -3,7 +3,6 @@ use nostr::key::{Keys, PublicKey};
 use nostr::types::RelayUrl;
 
 use crate::signers::event_contract::check_request;
-use crate::signers::prepare;
 use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
 /// An established NIP-46 remote signing session.
@@ -136,23 +135,18 @@ impl BunkerSession {
     /// mounted to show the link, and [`NostrAuthError::BunkerSessionClosed`] once the session was
     /// closed. A relay that refuses the request is [`NostrAuthError::BunkerRelayRefused`]. The
     /// request and the returned event follow the contract on
-    /// [`crate::AuthResult::sign_event`]: a returned event from another key is
+    /// [`crate::AuthResult::sign`]: a returned event from another key is
     /// [`NostrAuthError::SignerKeyMismatch`], and any other refusal is
-    /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`]. A request too large to
-    /// send, or whose answer would be, is [`NostrAuthError::SigningFailed`] before anything is sent.
-    pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        let unsigned = prepare(event_json, self.public_key)?;
-        self.sign(unsigned).await.map(|event| event.as_json())
-    }
-
-    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    /// [`NostrAuthError::SigningFailed`]. A request too large to send, or whose answer would be, is
+    /// [`NostrAuthError::SigningFailed`] before anything is sent.
+    pub async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
         let request = check_request(unsigned, self.public_key)?;
         imp::sign(self, request).await
     }
 
     /// NIP-44 encrypt via the remote signer (NIP-46 `nip44_encrypt` method).
     ///
-    /// A lost socket ends the request the same way as on [`sign_event`](Self::sign_event).
+    /// A lost socket ends the request the same way as on [`sign`](Self::sign).
     ///
     /// Before the first call on a session that has not signed anything, the signer is asked to sign
     /// a short check event that is never published; a signer that cannot sign it fails the call
@@ -181,7 +175,7 @@ impl BunkerSession {
 
     /// NIP-44 decrypt via the remote signer (NIP-46 `nip44_decrypt` method).
     ///
-    /// A lost socket ends the request the same way as on [`sign_event`](Self::sign_event).
+    /// A lost socket ends the request the same way as on [`sign`](Self::sign).
     ///
     /// Before the first call on a session that has not signed anything, the signer is asked to sign
     /// a short check event that is never published; a signer that cannot sign it fails the call
@@ -303,7 +297,7 @@ mod imp {
     use crate::types::NostrAuthError;
 
     thread_local! {
-        /// Global because challenges often arrive at `sign_event` and at restore, with the modal
+        /// Global because challenges often arrive during a NIP-46 `sign_event` request and at restore, with the modal
         /// closed, and threading a handle there would change public signatures. A tab is one
         /// thread and one user.
         static PROMPTS: ArcRwSignal<PromptList> = ArcRwSignal::new(PromptList::default());
@@ -543,7 +537,7 @@ mod imp {
         handlers: RefCell<Option<SocketHandlers>>,
         inflight: InflightSlot,
         connect_lock: ConnectLock,
-        /// Set by the first `sign_event` that passes `checked_event`; never cleared.
+        /// Set by the first `sign` that passes `checked`; never cleared.
         proven: Cell<bool>,
         proof_lock: ConnectLock,
         /// Set once by `close`, and never cleared.
@@ -1643,11 +1637,14 @@ mod imp {
             s.ensure_ws().await.unwrap();
             let ws = test_ws::sockets().get(0);
             test_ws::take_sent(&ws);
-            let event = format!(
-                r#"{{"kind":1,"content":"{}","tags":[],"created_at":1700000000}}"#,
-                "a".repeat(70_000)
+            let event = UnsignedEvent::new(
+                s.public_key,
+                nostr::types::Timestamp::from_secs(1_700_000_000),
+                nostr::event::Kind::TextNote,
+                [],
+                "a".repeat(70_000),
             );
-            let err = s.sign_event(&event).await.unwrap_err();
+            let err = s.sign(event).await.unwrap_err();
             assert!(
                 matches!(&err, NostrAuthError::SigningFailed(t) if t.contains("too large")),
                 "{err:?}"
@@ -2358,8 +2355,8 @@ mod tests {
     fn closed_session_refuses_before_any_socket() {
         let s = session();
         s.conn.close();
-        let event = r#"{"kind":1,"content":"x","tags":[],"created_at":1700000000}"#;
-        let polled = pin!(s.sign_event(event)).poll(&mut Context::from_waker(Waker::noop()));
+        let event = crate::signers::signer_traits::tests::unsigned(s.public_key);
+        let polled = pin!(s.sign(event)).poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(
             polled,
             Poll::Ready(Err(NostrAuthError::BunkerSessionClosed))

@@ -5,39 +5,9 @@ use nostr::key::PublicKey;
 
 use crate::types::NostrAuthError;
 
-/// NIP-46 lists `sign_event` params without `pubkey`, so an absent one is filled in. A `pubkey` or
-/// `id` the session could not sign is refused here, so nothing reaches a signer.
-///
-/// Fixed texts: `serde_json` messages quote values.
-pub fn prepare(event_json: &str, session: PublicKey) -> Result<UnsignedEvent, NostrAuthError> {
-    let mut value: serde_json::Value = serde_json::from_str(event_json).map_err(|e| {
-        debug!("event: the request is not valid JSON");
-        NostrAuthError::Serialization(format!(
-            "event is not valid JSON at line {}, column {}",
-            e.line(),
-            e.column()
-        ))
-    })?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        debug!("event: the request is not a JSON object");
-        NostrAuthError::Serialization("event must be a JSON object".into())
-    })?;
-    object
-        .entry("pubkey")
-        .or_insert_with(|| session.to_hex().into());
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "the serde error text quotes event values"
-    )]
-    let unsigned: UnsignedEvent = serde_json::from_value(value).map_err(|_| {
-        debug!("event: fields are missing or have the wrong type");
-        NostrAuthError::Serialization("event fields are missing or have the wrong type".into())
-    })?;
-    check_request(unsigned, session)
-}
-
-/// The pubkey and id rules of [`prepare`], for an already typed request.
-pub fn check_request(
+/// A `pubkey` the session could not sign or an `id` that does not match the fields is refused, so
+/// nothing reaches a signer.
+pub(super) fn check_request(
     unsigned: UnsignedEvent,
     session: PublicKey,
 ) -> Result<UnsignedEvent, NostrAuthError> {
@@ -66,16 +36,6 @@ pub(super) fn parse_returned(json: &str) -> Result<Event, NostrAuthError> {
         debug!("signer returned an invalid event");
         NostrAuthError::SigningFailed("signer returned an invalid event".into())
     })
-}
-
-#[cfg(all(test, not(feature = "ssr")))]
-pub(super) fn checked_event(
-    request: &UnsignedEvent,
-    session: PublicKey,
-    returned: &str,
-) -> Result<String, NostrAuthError> {
-    let event = parse_returned(returned)?;
-    checked(request, session, event).map(|event| event.as_json())
 }
 
 /// Returns the verified event itself, never the signer's bytes, so extra fields cannot leave the
@@ -118,17 +78,6 @@ mod tests {
     const PUBKEY_TEXT: &str = "Signing failed: event pubkey differs from the session key";
     const ID_TEXT: &str = "Signing failed: event id does not match its fields";
 
-    fn absent() -> &'static str {
-        r#"{"kind":1,"content":"hi","tags":[["t","x"]],"created_at":1700000000}"#
-    }
-
-    fn with_key(key: PublicKey) -> String {
-        format!(
-            r#"{{"pubkey":"{}","kind":1,"content":"hi","tags":[],"created_at":1700000000}}"#,
-            key.to_hex()
-        )
-    }
-
     fn local(keys: &Keys) -> [AuthResult; 2] {
         [
             AuthResult::Ncryptsec(RawKeySession::for_tests(keys.clone())),
@@ -137,37 +86,13 @@ mod tests {
     }
 
     #[test]
-    fn serialization_errors_quote_no_input() {
-        let key = Keys::generate().public_key();
-        for json in [
-            r#"{"kind":1,"content":"x","tags":[],"created_at":"secret-time"}"#,
-            r#"{"kind":"secret-kind","content":"x","tags":[],"created_at":1}"#,
-            r#"{"kind":1,"content":"secret-text""#,
-        ] {
-            let err = prepare(json, key).unwrap_err().to_string();
-            assert!(!err.contains("secret"), "{err}");
-        }
-    }
-
-    #[test]
-    fn absent_pubkey_is_filled_for_every_local_backend() {
-        let keys = Keys::generate();
-        for auth in local(&keys) {
-            let signed = ready(auth.sign_event(absent())).unwrap();
-            let event = nostr::event::Event::from_json(signed).unwrap();
-            event.verify().unwrap();
-            assert_eq!(event.pubkey, keys.public_key());
-        }
-    }
-
-    #[test]
     fn request_pubkey_must_match() {
         let keys = Keys::generate();
-        let other = with_key(Keys::generate().public_key());
-        let err = prepare(&other, keys.public_key()).unwrap_err();
+        let other = unsigned(Keys::generate().public_key());
+        let err = check_request(other.clone(), keys.public_key()).unwrap_err();
         assert_eq!(err.to_string(), PUBKEY_TEXT);
         for auth in local(&keys) {
-            let err = ready(auth.sign_event(&other)).unwrap_err();
+            let err = ready(auth.sign(other.clone())).unwrap_err();
             assert_eq!(err.to_string(), PUBKEY_TEXT);
         }
     }
@@ -176,55 +101,25 @@ mod tests {
     fn preset_id_must_match() {
         let keys = Keys::generate();
         let session = keys.public_key();
-        let mut event: serde_json::Value = serde_json::from_str(&with_key(session)).unwrap();
-        let right = prepare(&with_key(session), session).unwrap().compute_id();
-        let object = event.as_object_mut().unwrap();
-        object.insert("id".to_owned(), right.to_hex().into());
-        let kept = prepare(&event.to_string(), session).unwrap();
+        let mut event = unsigned(session);
+        let right = event.compute_id();
+        event.id = Some(right);
+        let kept = check_request(event.clone(), session).unwrap();
         assert_eq!(kept.id, Some(right));
-        let object = event.as_object_mut().unwrap();
-        object.insert("id".to_owned(), "ab".repeat(32).into());
-        let err = prepare(&event.to_string(), session).unwrap_err();
+        event.id = Some(nostr::event::EventId::from_byte_array([0xab; 32]));
+        let err = check_request(event.clone(), session).unwrap_err();
         assert_eq!(err.to_string(), ID_TEXT);
         for auth in local(&keys) {
-            let err = ready(auth.sign_event(&event.to_string())).unwrap_err();
+            let err = ready(auth.sign(event.clone())).unwrap_err();
             assert_eq!(err.to_string(), ID_TEXT);
         }
     }
 
     #[test]
-    fn request_shape_errors() {
-        let session = Keys::generate().public_key();
-        let good = r#""kind":1,"content":"x","tags":[],"created_at":1700000000"#;
-        let cases = [
-            "{".to_owned(),
-            "[1]".to_owned(),
-            "\"x\"".to_owned(),
-            r#"{"kind":1}"#.to_owned(),
-            format!(r#"{{"id":"",{good}}}"#),
-            format!(r#"{{"pubkey":null,{good}}}"#),
-            r#"{"kind":1,"content":"x","tags":[[1]],"created_at":1700000000}"#.to_owned(),
-            r#"{"kind":1,"content":"x","tags":[[]],"created_at":1700000000}"#.to_owned(),
-            r#"{"kind":70000,"content":"x","tags":[],"created_at":1700000000}"#.to_owned(),
-            r#"{"kind":1,"content":"x","tags":[],"created_at":1.5}"#.to_owned(),
-        ];
-        for case in cases {
-            assert!(
-                matches!(
-                    prepare(&case, session),
-                    Err(NostrAuthError::Serialization(_))
-                ),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn read_only_precedes_parsing() {
-        let auth = AuthResult::ReadOnly(crate::signers::ReadOnlyHandle {
-            public_key: Keys::generate().public_key(),
-        });
-        let err = ready(auth.sign_event("{}")).unwrap_err();
+    fn read_only_refuses_before_checking() {
+        let key = Keys::generate().public_key();
+        let auth = AuthResult::ReadOnly(crate::signers::ReadOnlyHandle { public_key: key });
+        let err = ready(auth.sign(unsigned(Keys::generate().public_key()))).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Signing failed: Read-only session cannot sign events"
@@ -240,6 +135,15 @@ mod tests {
         const INVALID: &str = "Signing failed: signer returned an invalid event";
         const OTHER_EVENT: &str =
             "Signing failed: signer returned an event other than the one requested";
+
+        fn checked_event(
+            request: &UnsignedEvent,
+            session: PublicKey,
+            returned: &str,
+        ) -> Result<String, NostrAuthError> {
+            let event = parse_returned(returned)?;
+            checked(request, session, event).map(|event| event.as_json())
+        }
 
         fn session() -> (Keys, UnsignedEvent) {
             let keys = Keys::generate();

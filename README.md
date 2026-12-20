@@ -169,8 +169,8 @@ fn PostButton() -> impl IntoView {
 }
 ```
 
-- `sign_event(&json)` is the same with JSON in and out. The request needs `kind`, `tags`, `content`
-  and `created_at`. A missing `pubkey` is filled in, and a different one is refused.
+- `sign(unsigned)` takes and returns the typed `UnsignedEvent` and `Event`. A request whose `pubkey`
+  is not the session key is refused.
 - Events from an extension or bunker are verified. Another key is `SignerKeyMismatch`, usually an
   account switch in the extension, reported after its own signing prompt. The session stays logged
   in, so switching back makes it work again. Any other altered or invalid event is `SigningFailed`.

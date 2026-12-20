@@ -91,12 +91,7 @@ impl PasskeySession {
     /// # Errors
     ///
     /// Returns an error if signing fails.
-    pub fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        let unsigned = super::prepare(event_json, self.keys.public_key())?;
-        self.sign(unsigned).map(|event| event.as_json())
-    }
-
-    pub(crate) fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    pub fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
         super::sign_with_keys(&self.keys, unsigned)
     }
 
@@ -824,26 +819,17 @@ mod imp {
 mod tests {
     use super::*;
     use crate::types::AuthResult;
-    use nostr::event::Event;
 
     #[test]
-    fn passkey_signs_rejects_malformed_json_and_names_method() {
+    fn passkey_signs_and_names_method() {
         let keys = Keys::generate();
         let s = PasskeySession {
             public_key: keys.public_key(),
             keys,
             credential_id: vec![1, 2, 3],
         };
-        assert!(matches!(
-            s.sign_event("{"),
-            Err(NostrAuthError::Serialization(_))
-        ));
-        let unsigned = format!(
-            r#"{{"pubkey":"{}","created_at":1700000000,"kind":1,"tags":[],"content":"hi"}}"#,
-            s.public_key.to_hex()
-        );
-        let signed = s.sign_event(&unsigned).unwrap();
-        Event::from_json(signed).unwrap().verify().unwrap();
+        let unsigned = crate::signers::signer_traits::tests::unsigned(s.public_key);
+        s.sign(unsigned).unwrap().verify().unwrap();
         assert_eq!(AuthResult::Passkey(s).method_name(), "Passkey");
     }
 
