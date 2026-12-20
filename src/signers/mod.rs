@@ -9,6 +9,7 @@ const NOT_ON_SERVER: &str = "not available on server";
 #[cfg(not(feature = "ssr"))]
 mod browser;
 mod event_contract;
+pub(crate) use event_contract::prepare;
 mod ncryptsec_worker;
 mod nip07;
 mod nip46;
@@ -34,7 +35,7 @@ pub use raw_key::RawKeySession;
 pub(crate) use raw_key::parse_ncryptsec;
 pub use read_only::ReadOnlyHandle;
 
-use nostr::event::FinalizeEvent;
+use nostr::event::{Event, FinalizeEvent, UnsignedEvent};
 use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip44;
 
@@ -92,14 +93,13 @@ pub(crate) fn sanitize_remote_text(text: &str) -> String {
         .collect()
 }
 
-fn sign_with_keys(keys: &Keys, event_json: &str) -> Result<String, NostrAuthError> {
-    let unsigned = event_contract::prepare(event_json, keys.public_key())?;
+fn sign_with_keys(keys: &Keys, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+    let unsigned = event_contract::check_request(unsigned, keys.public_key())?;
     debug!(kind = unsigned.kind.as_u16(), "local key: signing an event");
-    let signed = unsigned.finalize(keys).map_err(|e| {
+    unsigned.finalize(keys).map_err(|e| {
         debug!("local key: signing failed");
         NostrAuthError::SigningFailed(e.to_string())
-    })?;
-    serde_json::to_string(&signed).map_err(|e| NostrAuthError::Serialization(e.to_string()))
+    })
 }
 
 /// Refuse a key that is not on the curve. `PublicKey`'s `from_hex`, `from_slice` and `from_bech32`

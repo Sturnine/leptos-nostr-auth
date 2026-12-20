@@ -1,4 +1,4 @@
-#[cfg(not(feature = "ssr"))]
+#[cfg(any(test, not(feature = "ssr")))]
 use nostr::event::Event;
 use nostr::event::UnsignedEvent;
 use nostr::key::PublicKey;
@@ -9,10 +9,7 @@ use crate::types::NostrAuthError;
 /// `id` the session could not sign is refused here, so nothing reaches a signer.
 ///
 /// Fixed texts: `serde_json` messages quote values.
-pub(super) fn prepare(
-    event_json: &str,
-    session: PublicKey,
-) -> Result<UnsignedEvent, NostrAuthError> {
+pub fn prepare(event_json: &str, session: PublicKey) -> Result<UnsignedEvent, NostrAuthError> {
     let mut value: serde_json::Value = serde_json::from_str(event_json).map_err(|e| {
         debug!("event: the request is not valid JSON");
         NostrAuthError::Serialization(format!(
@@ -36,6 +33,14 @@ pub(super) fn prepare(
         debug!("event: fields are missing or have the wrong type");
         NostrAuthError::Serialization("event fields are missing or have the wrong type".into())
     })?;
+    check_request(unsigned, session)
+}
+
+/// The pubkey and id rules of [`prepare`], for an already typed request.
+pub fn check_request(
+    unsigned: UnsignedEvent,
+    session: PublicKey,
+) -> Result<UnsignedEvent, NostrAuthError> {
     if unsigned.pubkey != session {
         debug!("event: its pubkey differs from the session key");
         return Err(NostrAuthError::SigningFailed(
@@ -51,20 +56,39 @@ pub(super) fn prepare(
     Ok(unsigned)
 }
 
-/// Returns the verified value's JSON, never the signer's bytes, so extra fields cannot leave the
-/// crate.
-#[cfg(not(feature = "ssr"))]
+#[cfg(any(test, not(feature = "ssr")))]
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the serde error text quotes event values"
+)]
+pub(super) fn parse_returned(json: &str) -> Result<Event, NostrAuthError> {
+    Event::from_json(json).map_err(|_| {
+        debug!("signer returned an invalid event");
+        NostrAuthError::SigningFailed("signer returned an invalid event".into())
+    })
+}
+
+#[cfg(all(test, not(feature = "ssr")))]
 pub(super) fn checked_event(
     request: &UnsignedEvent,
     session: PublicKey,
     returned: &str,
 ) -> Result<String, NostrAuthError> {
+    let event = parse_returned(returned)?;
+    checked(request, session, event).map(|event| event.as_json())
+}
+
+/// Returns the verified event itself, never the signer's bytes, so extra fields cannot leave the
+/// crate.
+#[cfg(not(feature = "ssr"))]
+pub(super) fn checked(
+    request: &UnsignedEvent,
+    session: PublicKey,
+    event: Event,
+) -> Result<Event, NostrAuthError> {
     let failed = |text: &str| {
         debug!(reason = text, "event: the signer's event was refused");
         Err(NostrAuthError::SigningFailed(text.to_owned()))
-    };
-    let Ok(event) = Event::from_json(returned) else {
-        return failed("signer returned an invalid event");
     };
     if super::check_on_curve(&event.pubkey).is_err() {
         return failed("signer returned an invalid event");
@@ -79,7 +103,7 @@ pub(super) fn checked_event(
     if event.verify().is_err() || event.id != request.compute_id() {
         return failed("signer returned an event other than the one requested");
     }
-    Ok(event.as_json())
+    Ok(event)
 }
 
 #[cfg(test)]

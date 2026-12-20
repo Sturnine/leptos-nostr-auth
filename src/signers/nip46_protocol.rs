@@ -545,9 +545,9 @@ pub(super) fn public_key_result(result: ResponseResult) -> Result<PublicKey, Rpc
 }
 
 /// The signed event, shape-checked only.
-pub(super) fn signed_event_result(result: ResponseResult) -> Result<String, RpcFailure> {
+pub(super) fn signed_event_result(result: ResponseResult) -> Result<Event, RpcFailure> {
     if let ResponseResult::SignEvent(event) = result {
-        Ok(event.as_json())
+        Ok(*event)
     } else {
         debug!("nip46: the sign_event result has the wrong shape");
         Err(RpcFailure::Malformed(UNEXPECTED_RESULT))
@@ -1922,7 +1922,7 @@ mod tests {
         let body = serde_json::json!({"id": ID, "result": signed.as_json()});
         let event = fx.signed(&body.to_string());
         let result = only_outcome(fx.feed(&frame(&event))).unwrap();
-        assert_eq!(signed_event_result(result).unwrap(), signed.as_json());
+        assert_eq!(signed_event_result(result).unwrap(), signed);
         let mut fx = Fx::new(NostrConnectMethod::SignEvent);
         let event = fx.response("not an event");
         assert!(matches!(

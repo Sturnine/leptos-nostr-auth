@@ -1,6 +1,9 @@
+use nostr::event::{Event, UnsignedEvent};
 use nostr::key::{Keys, PublicKey};
 use nostr::types::RelayUrl;
 
+use crate::signers::event_contract::check_request;
+use crate::signers::prepare;
 use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 
 /// An established NIP-46 remote signing session.
@@ -138,7 +141,13 @@ impl BunkerSession {
     /// [`NostrAuthError::SigningFailed`] or [`NostrAuthError::Serialization`]. A request too large to
     /// send, or whose answer would be, is [`NostrAuthError::SigningFailed`] before anything is sent.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        imp::sign_event(self, event_json).await
+        let unsigned = prepare(event_json, self.public_key)?;
+        self.sign(unsigned).await.map(|event| event.as_json())
+    }
+
+    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+        let request = check_request(unsigned, self.public_key)?;
+        imp::sign(self, request).await
     }
 
     /// NIP-44 encrypt via the remote signer (NIP-46 `nip44_encrypt` method).
@@ -269,7 +278,7 @@ mod imp {
     use core::fmt::Write;
     use js_sys::{Array, Promise};
     use leptos::prelude::{ArcRwSignal, Read, Update, WithUntracked};
-    use nostr::event::{Kind, Tag, UnsignedEvent};
+    use nostr::event::{Event, Kind, Tag, UnsignedEvent};
     use nostr::key::{Keys, PublicKey, SecretKey};
     use nostr::nips::nip46::{NostrConnectMethod, NostrConnectRequest, ResponseResult};
     use nostr::types::RelayUrl;
@@ -282,7 +291,7 @@ mod imp {
     use crate::signers::browser::{
         RpcTimer, js_err_msg, make_rpc_promise, now_timestamp, random_bytes,
     };
-    use crate::signers::event_contract::{checked_event, prepare};
+    use crate::signers::event_contract::checked;
     use crate::signers::nip46_protocol::{
         AUTH_URL_TIMEOUT_SECS, AttemptLog, BunkerTarget, DeadlineAction, Effect, Handshake,
         HttpsUrl, Inflight, MAX_FRAME_CHARS, Overlay, Peer, PromptList, RECONNECT_CANCELLED,
@@ -764,18 +773,17 @@ mod imp {
         .await
     }
 
-    pub(super) async fn sign_event(
+    pub(super) async fn sign(
         session: &BunkerSession,
-        event_json: &str,
-    ) -> Result<String, NostrAuthError> {
-        let request = prepare(event_json, session.public_key)?;
+        request: UnsignedEvent,
+    ) -> Result<Event, NostrAuthError> {
         debug!(kind = request.kind.as_u16(), "nip46: sign request");
         let returned = session
             .send_rpc(&NostrConnectRequest::SignEvent(request.clone()))
             .await
             .and_then(signed_event_result)
             .map_err(RpcFailure::into_signing_error)?;
-        let checked = checked_event(&request, session.public_key, &returned).inspect_err(|_| {
+        let checked = checked(&request, session.public_key, returned).inspect_err(|_| {
             debug!(
                 kind = request.kind.as_u16(),
                 "nip46: the signed event was refused"
@@ -873,7 +881,7 @@ mod imp {
             [Tag::custom("challenge", [hex_of(&random_bytes(32))])],
             "leptos-nostr-auth: confirm this signer holds the key",
         );
-        let outcome = match sign_event(session, &challenge.as_json()).await {
+        let outcome = match sign(session, challenge).await {
             Ok(_) => Ok(()),
             Err(NostrAuthError::SigningFailed(why)) => Err(NostrAuthError::EncryptionFailed(
                 format!("{PROOF_FAILED}: {why}"),
@@ -2234,6 +2242,7 @@ mod imp {
 
 #[cfg(feature = "ssr")]
 mod imp {
+    use nostr::event::{Event, UnsignedEvent};
     use nostr::key::PublicKey;
 
     use super::BunkerSession;
@@ -2256,10 +2265,10 @@ mod imp {
         Err(NostrAuthError::BunkerConnectionFailed(NOT_ON_SERVER.into()))
     }
 
-    pub(super) async fn sign_event(
+    pub(super) async fn sign(
         _session: &BunkerSession,
-        _event_json: &str,
-    ) -> Result<String, NostrAuthError> {
+        _request: UnsignedEvent,
+    ) -> Result<Event, NostrAuthError> {
         Err(NostrAuthError::SigningFailed(NOT_ON_SERVER.into()))
     }
 
@@ -2551,7 +2560,9 @@ pub(super) mod server_tests {
             "Bunker connection failed: not available on server"
         );
         assert_eq!(
-            text(ready(s.sign_event("{}"))),
+            text(ready(s.sign(
+                crate::signers::signer_traits::tests::unsigned(s.public_key)
+            ))),
             "Signing failed: not available on server"
         );
         let peer = Keys::generate().public_key();
@@ -2574,7 +2585,9 @@ pub(super) mod server_tests {
         let auth = crate::types::AuthResult::Bunker(Box::new(s));
         auth.close_session();
         assert_eq!(
-            text(ready(auth.sign_event("{}"))),
+            text(ready(auth.sign(
+                crate::signers::signer_traits::tests::unsigned(auth.public_key())
+            ))),
             "Signing failed: not available on server"
         );
         let peer = Keys::generate().public_key();

@@ -1,5 +1,8 @@
+use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
 
+use crate::signers::event_contract::check_request;
+use crate::signers::prepare;
 use crate::types::NostrAuthError;
 
 /// Handle to an authenticated NIP-07 browser extension session.
@@ -42,7 +45,13 @@ impl Nip07Handle {
     /// [`NostrAuthError::SignerKeyMismatch`] means the extension signed with another key, and
     /// [`NostrAuthError::ExtensionNotFound`] means `window.nostr` or `signEvent` is missing.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        imp::sign_event(self, event_json).await
+        let unsigned = prepare(event_json, self.public_key)?;
+        self.sign(unsigned).await.map(|event| event.as_json())
+    }
+
+    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+        let request = check_request(unsigned, self.public_key)?;
+        imp::sign(self, request).await
     }
 
     /// NIP-44 encrypt via extension, after checking the extension is still on this session's
@@ -87,13 +96,14 @@ impl Nip07Handle {
 #[cfg(not(feature = "ssr"))]
 mod imp {
     use js_sys::Reflect;
+    use nostr::event::{Event, UnsignedEvent};
     use nostr::key::PublicKey;
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::JsFuture;
 
     use super::Nip07Handle;
     use crate::signers::browser::{RpcTimer, js_err_msg, make_rpc_promise};
-    use crate::signers::event_contract::{checked_event, prepare};
+    use crate::signers::event_contract::{checked, parse_returned};
     use crate::signers::{is_nip44_payload, public_key_from_hex};
     use crate::types::NostrAuthError;
 
@@ -213,11 +223,10 @@ mod imp {
 
     /// A value that cannot be stringified has no text, which `checked_event` refuses without
     /// quoting anything from JS.
-    pub(super) async fn sign_event(
+    pub(super) async fn sign(
         handle: &Nip07Handle,
-        event_json: &str,
-    ) -> Result<String, NostrAuthError> {
-        let request = prepare(event_json, handle.public_key)?;
+        request: UnsignedEvent,
+    ) -> Result<Event, NostrAuthError> {
         debug!(kind = request.kind.as_u16(), "nip07: sign request");
         let event = js_sys::JSON::parse(&request.as_json()).map_err(|e| {
             debug!("nip07: the event cannot be parsed for the extension");
@@ -233,7 +242,8 @@ mod imp {
             .ok()
             .and_then(|s| s.as_string())
             .unwrap_or_default();
-        let checked = checked_event(&request, handle.public_key, &returned);
+        let checked =
+            parse_returned(&returned).and_then(|event| checked(&request, handle.public_key, event));
         debug!(
             kind = request.kind.as_u16(),
             signed = checked.is_ok(),
@@ -316,6 +326,7 @@ mod imp {
 
 #[cfg(feature = "ssr")]
 mod imp {
+    use nostr::event::{Event, UnsignedEvent};
     use nostr::key::PublicKey;
 
     use super::Nip07Handle;
@@ -332,10 +343,10 @@ mod imp {
         Err(NostrAuthError::ExtensionNotFound)
     }
 
-    pub(super) async fn sign_event(
+    pub(super) async fn sign(
         _handle: &Nip07Handle,
-        _event_json: &str,
-    ) -> Result<String, NostrAuthError> {
+        _request: UnsignedEvent,
+    ) -> Result<Event, NostrAuthError> {
         Err(NostrAuthError::SigningFailed(NOT_ON_SERVER.into()))
     }
 
@@ -361,7 +372,7 @@ mod imp {
 mod server_tests {
     use super::super::server_tests::{ready, text};
     use super::*;
-    use crate::signers::signer_traits::tests::{UNAVAILABLE, off_curve};
+    use crate::signers::signer_traits::tests::{UNAVAILABLE, off_curve, unsigned};
     use nostr::key::Keys;
 
     #[test]
@@ -378,7 +389,7 @@ mod server_tests {
             "Browser extension (window.nostr) not found"
         );
         assert_eq!(
-            text(ready(h.sign_event("{}"))),
+            text(ready(h.sign(unsigned(h.public_key)))),
             "Signing failed: not available on server"
         );
         let peer = Keys::generate().public_key();
