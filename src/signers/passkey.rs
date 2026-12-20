@@ -1,3 +1,4 @@
+use nostr::event::{Event, UnsignedEvent};
 use nostr::key::{Keys, PublicKey};
 
 use crate::types::NostrAuthError;
@@ -91,7 +92,12 @@ impl PasskeySession {
     ///
     /// Returns an error if signing fails.
     pub fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
-        super::sign_with_keys(&self.keys, event_json)
+        let unsigned = super::prepare(event_json, self.keys.public_key())?;
+        self.sign(unsigned).map(|event| event.as_json())
+    }
+
+    pub(crate) fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
+        super::sign_with_keys(&self.keys, unsigned)
     }
 
     /// NIP-44 v2 encrypt with the in-memory key.

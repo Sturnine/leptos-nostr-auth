@@ -1,8 +1,10 @@
+use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::signers::prepare;
 use crate::signers::{BunkerSession, Nip07Handle, PasskeySession, RawKeySession, ReadOnlyHandle};
 
 /// Result of a successful authentication attempt.
@@ -24,6 +26,11 @@ pub enum AuthResult {
     /// Raw nsec paste: in-memory key (only with `insecure_nsec_input` feature)
     #[cfg(feature = "insecure_nsec_input")]
     RawNsec(RawKeySession),
+}
+
+fn read_only_refusal() -> NostrAuthError {
+    debug!("auth: a read-only session cannot sign");
+    NostrAuthError::SigningFailed("Read-only session cannot sign events".into())
 }
 
 impl AuthResult {
@@ -78,19 +85,23 @@ impl AuthResult {
     /// [`NostrAuthError::SigningFailed`]. Match the variant, not the text.
     pub async fn sign_event(&self, event_json: &str) -> Result<String, NostrAuthError> {
         debug!(method = self.method_name(), "auth: sign_event requested");
+        if matches!(self, Self::ReadOnly(_)) {
+            return Err(read_only_refusal());
+        }
+        let unsigned = prepare(event_json, self.public_key())?;
+        self.sign(unsigned).await.map(|event| event.as_json())
+    }
+
+    /// [`sign_event`](Self::sign_event) for a typed request, returning the typed event.
+    pub(crate) async fn sign(&self, unsigned: UnsignedEvent) -> Result<Event, NostrAuthError> {
         match self {
-            Self::Extension(h) => h.sign_event(event_json).await,
-            Self::Bunker(s) => s.sign_event(event_json).await,
-            Self::Passkey(s) => s.sign_event(event_json),
-            Self::ReadOnly(_) => {
-                debug!("auth: a read-only session cannot sign");
-                Err(NostrAuthError::SigningFailed(
-                    "Read-only session cannot sign events".into(),
-                ))
-            }
-            Self::Ncryptsec(s) => s.sign_event(event_json),
+            Self::Extension(h) => h.sign(unsigned).await,
+            Self::Bunker(s) => s.sign(unsigned).await,
+            Self::Passkey(s) => s.sign(unsigned),
+            Self::ReadOnly(_) => Err(read_only_refusal()),
+            Self::Ncryptsec(s) => s.sign(unsigned),
             #[cfg(feature = "insecure_nsec_input")]
-            Self::RawNsec(s) => s.sign_event(event_json),
+            Self::RawNsec(s) => s.sign(unsigned),
         }
     }
 

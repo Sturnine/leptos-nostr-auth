@@ -58,21 +58,8 @@ impl AsyncSignEvent for AuthResult {
         &self,
         unsigned: UnsignedEvent,
     ) -> Pin<Box<dyn Future<Output = Result<Event, Self::Error>> + Send + '_>> {
-        send_future(
-            move || async move { returned_event(self.sign_event(&unsigned.as_json()).await?) },
-        )
+        send_future(move || async move { self.sign(unsigned).await })
     }
-}
-
-#[expect(
-    clippy::map_err_ignore,
-    reason = "the serde error text quotes event values"
-)]
-fn returned_event(json: String) -> Result<Event, NostrAuthError> {
-    Event::from_json(json).map_err(|_| {
-        debug!("signer returned an invalid event");
-        NostrAuthError::SigningFailed("signer returned an invalid event".into())
-    })
 }
 
 /// Runs through [`AuthResult::nip44_encrypt`] and [`AuthResult::nip44_decrypt`], and returns
@@ -112,6 +99,7 @@ impl AsyncNip44 for AuthResult {
 #[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
 pub(in crate::signers) mod tests {
     use super::*;
+    use crate::signers::event_contract::parse_returned;
     use crate::signers::{Nip07Handle, PasskeySession, RawKeySession, ReadOnlyHandle};
     use core::error::Error as _;
     use core::pin::pin;
@@ -229,7 +217,7 @@ pub(in crate::signers) mod tests {
 
     #[test]
     fn invalid_returned_event_quotes_no_text() {
-        let err = returned_event(r#"{"kind":"secret-kind"}"#.into()).unwrap_err();
+        let err = parse_returned(r#"{"kind":"secret-kind"}"#).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Signing failed: signer returned an invalid event"
