@@ -9,7 +9,7 @@ use crate::types::NostrAuthError;
 #[non_exhaustive]
 pub struct Nip07Handle {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
 }
 
 impl Nip07Handle {
@@ -224,7 +224,7 @@ mod imp {
         debug!(kind = request.kind.as_u16(), "nip07: sign request");
         let event = js_sys::JSON::parse(&request.as_json()).map_err(|e| {
             debug!("nip07: the event cannot be parsed for the extension");
-            NostrAuthError::Serialization(js_err_msg(&e))
+            NostrAuthError::SigningFailed(js_err_msg(&e))
         })?;
         let signed = settle(
             nostr_sign_event(&event),

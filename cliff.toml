@@ -35,6 +35,9 @@ commit_parsers = [
   # One-off for 0.5.0; remove once v0.5.0 is tagged.
   { sha = "1ee02e670b903eedb1603a9aebbac5d9d6efcd5c", skip = true },
   { sha = "0ef31b35ac7bda23f0957f72aace8947cf906c6b", skip = true },
+  { sha = "2e9cef8a1b86e0513bf4066e385e653a95a3f496", skip = true },
+  { sha = "aeca9ff3297d934e9b84b1ad41f8803f1702ed84", skip = true },
+  { sha = "514a70c54290f89dd674ac3302b03c59a60c4a16", skip = true },
   { field = "scope", pattern = '(?i)^(test|ci|chore|style|build)$', skip = true },
   { message = '(?i)^feat\b', group = "<!-- 0 -->Added" },
   { message = '(?i)^(perf|refactor|revert|reapply)\b', group = "<!-- 1 -->Changed" },

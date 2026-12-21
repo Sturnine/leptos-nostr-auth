@@ -100,8 +100,8 @@ pub struct NostrAuthContext {
     ///
     /// It does what a login in the modal does: ends a restore in flight, saves the session under
     /// [`NostrAuthConfig::storage_key`] by the rules in [`NostrAuthProvider`], replaces and closes
-    /// the previous session, and closes the modal. Its result is dropped without a trace if the
-    /// provider is gone.
+    /// the previous session, and closes the modal. `run` panics once the provider is gone, so use
+    /// `try_run` from code that can outlive it.
     pub login: Callback<AuthResult>,
     /// Delete the saved session and nothing else: the user stays logged in, a login in the modal
     /// continues and the modal stays open.
@@ -164,7 +164,7 @@ impl NostrAuthContext {
     ///   modal.
     /// - [`NostrAuthError::WrongPassword`] for a wrong password. The saved session is kept.
     /// - [`NostrAuthError::UnlockCancelled`] when a logout, a login, `forget_saved_session` or another
-    ///   tab's removal of the saved session ended it first.
+    ///   tab's removal of the saved session ended it first. Unmounting the provider ends it too.
     /// - A worker error such as [`NostrAuthError::NcryptsecWorkerFailed`].
     pub async fn unlock(&self, password: &str) -> Result<(), NostrAuthError> {
         let UnlockLink {
@@ -308,8 +308,8 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 /// | Login or logout during a restore | As above | The restore is cancelled, its result discarded, and `is_restoring` ends at once |
 /// | Failed or cancelled login in the modal | Untouched | A restore in flight continues |
 ///
-/// Per method, restore re-asks the extension for its key; opens a socket to the stored bunker relays
-/// in order and sends `get_public_key` with the stored pairing key; or, for a passkey, runs
+/// Per method, restore re-asks the extension for its key; sends `get_public_key` with the stored pairing key to
+/// every stored bunker relay at once; or, for a passkey, runs
 /// `navigator.credentials.get` from the login click. Each must return the stored key. A read-only
 /// session restores from the stored key, which must be on the curve. A bunker's matching key does
 /// not prove that the signer holds it, and a signer that answers `get_public_key` to a revoked
@@ -420,16 +420,22 @@ pub fn NostrAuthProvider(
     let (unlocking, set_unlocking) = signal(false);
     let restore_handle = StoredValue::new(None::<AbortHandle>);
 
-    on_cleanup(move || {
+    let abort_restore = move || {
         restore_handle.with_value(|handle| {
             if let Some(handle) = handle {
-                #[cfg(feature = "tracing")]
-                if restoring.get_untracked() {
-                    debug!("aborting the running restore");
-                }
                 handle.abort();
             }
         });
+    };
+
+    on_cleanup(move || {
+        #[cfg(feature = "tracing")]
+        if restoring.get_untracked() && restore_handle.with_value(Option::is_some) {
+            debug!("aborting the running restore");
+        }
+        abort_restore();
+        attempt.cancel();
+        unlock_attempt.cancel();
     });
 
     let cancel_restore = move || {
@@ -437,11 +443,7 @@ pub fn NostrAuthProvider(
         if restoring.get_untracked() {
             debug!("cancelling the running restore");
         }
-        restore_handle.with_value(|handle| {
-            if let Some(handle) = handle {
-                handle.abort();
-            }
-        });
+        abort_restore();
         set_restoring.set(false);
         set_restore_error.set(None);
     };
@@ -759,11 +761,11 @@ mod tests {
     use crate::types::LoginMethod;
 
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
-    const EXTENSION_JSON: &str = r#"{"method":"Extension","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
-    const READ_ONLY_JSON: &str = r#"{"method":"ReadOnly","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
-    const BUNKER_JSON: &str = r#"{"method":"Bunker","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","client_secret_hex":"cc"}"#;
-    const PASSKEY_JSON: &str = r#"{"method":"Passkey","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","credential_id":"AAEC"}"#;
-    const NCRYPTSEC_JSON: &str = r#"{"method":"Ncryptsec","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","ncryptsec":"ncryptsec1xx"}"#;
+    const EXTENSION_JSON: &str = r#"{"Extension":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}}"#;
+    const READ_ONLY_JSON: &str = r#"{"ReadOnly":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}}"#;
+    const BUNKER_JSON: &str = r#"{"Bunker":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","client_secret_hex":"cc"}}"#;
+    const PASSKEY_JSON: &str = r#"{"Passkey":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","credential_id":"AAEC"}}"#;
+    const NCRYPTSEC_JSON: &str = r#"{"Ncryptsec":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","ncryptsec":"ncryptsec1xx"}}"#;
 
     fn public_key() -> nostr::key::PublicKey {
         nostr::key::PublicKey::from_hex(USER).unwrap()

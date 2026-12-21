@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
@@ -248,13 +250,12 @@ impl core::fmt::Debug for AuthResult {
 /// still-encrypted `ncryptsec` for an ncryptsec session, whose password can be guessed offline by
 /// anyone who reads it. See "Bunkers" and "Security limits" in the README.
 ///
-/// Every `public_key` is checked as a point on the curve when decoded, so a stored value with
-/// another shape or an off-curve key reads as nothing stored.
+/// Every `public_key` is checked as a point on the curve when decoded, so a stored value with a missing
+/// field, a field of another type, an unknown variant or an off-curve key reads as nothing stored.
 ///
 /// `Debug` prints `uri`, `client_secret_hex` and `ncryptsec` as `<redacted>`. Serde output carries
 /// them in full.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "method")]
 #[non_exhaustive]
 pub enum PersistedSession {
     /// NIP-07 browser extension.
@@ -441,29 +442,36 @@ macro_rules! strings {
         /// Errors that come from [`NostrAuthError`] keep their own text. Match the error you
         /// receive to word it yourself.
         #[derive(Clone, Debug, PartialEq, Eq)]
-        #[expect(
-            clippy::exhaustive_structs,
-            reason = "consumers construct this with struct update syntax"
-        )]
+        #[non_exhaustive]
         pub struct NostrAuthStrings {
             $(
                 #[doc = concat!("Default: \"", $default, "\"")]
-                pub $name: String,
+                pub $name: Cow<'static, str>,
             )*
             $(
                 #[cfg(feature = "insecure_nsec_input")]
                 #[doc = concat!("Default: \"", $gdefault, "\"")]
-                pub $gname: String,
+                pub $gname: Cow<'static, str>,
             )*
+        }
+
+        impl NostrAuthStrings {
+            /// Changes fields in place and returns the strings. The struct is `#[non_exhaustive]`,
+            /// so a struct literal with `..Default::default()` does not compile outside this crate.
+            #[must_use]
+            pub fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+                change(&mut self);
+                self
+            }
         }
 
         impl Default for NostrAuthStrings {
             fn default() -> Self {
                 Self {
-                    $($name: $default.to_owned(),)*
+                    $($name: Cow::Borrowed($default),)*
                     $(
                         #[cfg(feature = "insecure_nsec_input")]
-                        $gname: $gdefault.to_owned(),
+                        $gname: Cow::Borrowed($gdefault),
                     )*
                 }
             }
@@ -557,18 +565,15 @@ strings! {
 
 /// Configuration for [`crate::modal::NostrAuthModal`] and [`crate::context::NostrAuthProvider`].
 ///
-/// Construct with struct update syntax from [`Default`]:
+/// Start from [`Default`] and change fields with [`NostrAuthConfig::with`]:
 /// ```rust
 /// use leptos_nostr_auth::NostrAuthConfig;
 ///
-/// let config = NostrAuthConfig { rp_name: "My App".to_owned(), ..Default::default() };
+/// let config = NostrAuthConfig::default().with(|c| c.rp_name = "My App".to_owned());
 /// assert_eq!(config.rp_name, "My App");
 /// ```
 #[derive(Clone)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "consumers construct this with struct update syntax"
-)]
+#[non_exhaustive]
 pub struct NostrAuthConfig {
     /// Persist session to localStorage after login (default: `true`).
     ///
@@ -627,6 +632,16 @@ pub struct NostrAuthConfig {
     pub strings: NostrAuthStrings,
 }
 
+impl NostrAuthConfig {
+    /// Changes fields in place and returns the config. The struct is `#[non_exhaustive]`, so a
+    /// struct literal with `..Default::default()` does not compile outside this crate.
+    #[must_use]
+    pub fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+        change(&mut self);
+        self
+    }
+}
+
 impl Default for NostrAuthConfig {
     fn default() -> Self {
         Self {
@@ -682,6 +697,7 @@ pub enum NostrAuthError {
     /// The bunker's relay refused a request. The text is fixed, because relay frames are
     /// unauthenticated and a hostile relay chooses `reason`; the modal shows only the fixed text.
     #[error("The bunker's relay refused the request")]
+    #[non_exhaustive]
     BunkerRelayRefused {
         /// The relay's text with control and invisible characters removed, at most 200 characters.
         /// Untrusted: never show it as the app's own message.
@@ -754,9 +770,6 @@ pub enum NostrAuthError {
     /// bytes.
     #[error("NIP-44 encryption or decryption failed: {0}")]
     EncryptionFailed(String),
-    /// JSON serialization/deserialization failed.
-    #[error("Serialization error: {0}")]
-    Serialization(String),
 }
 
 #[cfg(test)]
@@ -830,7 +843,7 @@ mod tests {
         const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
         const OFF_CURVE: &str = "eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34";
         let decode = |json: String| serde_json::from_str::<PersistedSession>(&json).ok();
-        let read_only = |key: &str| format!(r#"{{"method":"ReadOnly","public_key":"{key}"}}"#);
+        let read_only = |key: &str| format!(r#"{{"ReadOnly":{{"public_key":"{key}"}}}}"#);
         assert_eq!(
             decode(read_only(USER)),
             Some(PersistedSession::ReadOnly {
@@ -839,16 +852,13 @@ mod tests {
         );
         assert_eq!(decode(read_only(OFF_CURVE)), None);
         assert_eq!(decode(read_only("zz")), None);
-        assert_eq!(
-            decode(r#"{"method":"Bunker","public_key":"x"}"#.to_owned()),
-            None
-        );
+        assert_eq!(decode(r#"{"Bunker":{"public_key":"x"}}"#.to_owned()), None);
         let missing = [
-            r#"{"method":"Bunker","public_key":"K","client_secret_hex":"cc"}"#,
-            r#"{"method":"Bunker","public_key":"K","uri":"bunker://bb"}"#,
-            r#"{"method":"Passkey","public_key":"K"}"#,
-            r#"{"method":"Ncryptsec","public_key":"K"}"#,
-            r#"{"method":"Unknown","public_key":"K"}"#,
+            r#"{"Bunker":{"public_key":"K","client_secret_hex":"cc"}}"#,
+            r#"{"Bunker":{"public_key":"K","uri":"bunker://bb"}}"#,
+            r#"{"Passkey":{"public_key":"K"}}"#,
+            r#"{"Ncryptsec":{"public_key":"K"}}"#,
+            r#"{"Unknown":{"public_key":"K"}}"#,
             r#"{"public_key":"K"}"#,
         ];
         for json in missing {
@@ -939,6 +949,211 @@ mod tests {
         ];
         for (name, auth) in &cases {
             check(name, auth);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests assert by unwrapping")]
+mod persisted_session_pins {
+    use super::*;
+
+    const K: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+
+    fn key() -> PublicKey {
+        PublicKey::from_hex(K).unwrap()
+    }
+
+    fn ext() -> PersistedSession {
+        PersistedSession::Extension { public_key: key() }
+    }
+
+    fn read_only() -> PersistedSession {
+        PersistedSession::ReadOnly { public_key: key() }
+    }
+
+    fn bunker() -> PersistedSession {
+        PersistedSession::Bunker {
+            public_key: key(),
+            uri: "u".to_owned(),
+            client_secret_hex: "c".to_owned(),
+        }
+    }
+
+    fn passkey() -> PersistedSession {
+        PersistedSession::Passkey {
+            public_key: key(),
+            credential_id: "i".to_owned(),
+        }
+    }
+
+    fn ncryptsec() -> PersistedSession {
+        PersistedSession::Ncryptsec {
+            public_key: key(),
+            ncryptsec: "n".to_owned(),
+        }
+    }
+
+    fn decode(json: &str) -> Option<PersistedSession> {
+        serde_json::from_str(json).ok()
+    }
+
+    #[test]
+    fn every_variant_round_trips() {
+        for session in [ext(), bunker(), passkey(), read_only(), ncryptsec()] {
+            let json = serde_json::to_string(&session).unwrap();
+            assert_eq!(decode(&json), Some(session), "{json}");
+        }
+    }
+
+    #[test]
+    fn serialised_shape_is_the_variant_name_around_its_fields() {
+        let at = |s: &PersistedSession| serde_json::to_string(s).unwrap();
+        assert_eq!(
+            at(&ext()),
+            format!(r#"{{"Extension":{{"public_key":"{K}"}}}}"#)
+        );
+        assert_eq!(
+            at(&bunker()),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","uri":"u","client_secret_hex":"c"}}}}"#)
+        );
+        assert_eq!(
+            at(&passkey()),
+            format!(r#"{{"Passkey":{{"public_key":"{K}","credential_id":"i"}}}}"#)
+        );
+        assert_eq!(
+            at(&read_only()),
+            format!(r#"{{"ReadOnly":{{"public_key":"{K}"}}}}"#)
+        );
+        assert_eq!(
+            at(&ncryptsec()),
+            format!(r#"{{"Ncryptsec":{{"public_key":"{K}","ncryptsec":"n"}}}}"#)
+        );
+        let escaped = PersistedSession::Passkey {
+            public_key: key(),
+            credential_id: "a\"b\\c\n\u{e9}".to_owned(),
+        };
+        assert_eq!(decode(&at(&escaped)), Some(escaped));
+    }
+
+    #[test]
+    fn accepted_shapes() {
+        let up = K.to_uppercase();
+        let cases: Vec<(String, PersistedSession)> = vec![
+            (format!(r#"{{"Extension":["{K}"]}}"#), ext()),
+            (
+                format!(r#" {{ "ReadOnly" : {{ "public_key" : "{K}" }} }} "#),
+                read_only(),
+            ),
+            (
+                format!(r#"{{"Bunker":{{"uri":"u","client_secret_hex":"c","public_key":"{K}"}}}}"#),
+                bunker(),
+            ),
+            (
+                format!(r#"{{"Bunker":{{"client_secret_hex":"c","uri":"u","public_key":"{K}"}}}}"#),
+                bunker(),
+            ),
+            (
+                format!(r#"{{"Ext\u0065nsion":{{"public_key":"{K}"}}}}"#),
+                ext(),
+            ),
+            (
+                format!(r#"{{"Extension":{{"public\u005fkey":"{K}"}}}}"#),
+                ext(),
+            ),
+            (format!(r#"{{"Extension":{{"public_key":"{up}"}}}}"#), ext()),
+            (
+                format!(r#"{{"Extension":{{"public_key":"{K}00"}}}}"#),
+                ext(),
+            ),
+            (
+                format!(r#"{{"Extension":{{"public_key":"{K}","extra":1}}}}"#),
+                ext(),
+            ),
+            (
+                format!(r#"{{"Extension":{{"x":{{"a":[1,{{"b":null}}]}},"public_key":"{K}"}}}}"#),
+                ext(),
+            ),
+            (
+                format!(r#"{{"Extension":{{"public_key":"{K}","x":1,"x":2}}}}"#),
+                ext(),
+            ),
+            (
+                format!(r#"{{"Extension":{{"public_key":"{K}","uri":5,"ncryptsec":null}}}}"#),
+                ext(),
+            ),
+            (
+                format!(
+                    r#"{{"Passkey":{{"public_key":"{K}","credential_id":"i","ncryptsec":1}}}}"#
+                ),
+                passkey(),
+            ),
+            (
+                format!(r#"{{"Ncryptsec":{{"public_key":"{K}","ncryptsec":"n","uri":[]}}}}"#),
+                ncryptsec(),
+            ),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(decode(&json), Some(expected), "{json}");
+        }
+    }
+
+    #[test]
+    fn rejected_shapes() {
+        let off_curve = "0".repeat(64);
+        let cases: Vec<String> = vec![
+            String::new(),
+            "null".to_owned(),
+            "true".to_owned(),
+            "5".to_owned(),
+            "[]".to_owned(),
+            "{}".to_owned(),
+            r#""Extension""#.to_owned(),
+            format!(r#"["Extension","{K}"]"#),
+            format!(r#"{{"Extension":{{"public_key":"{K}"}}}} x"#),
+            format!(r#"{{"Extension":{{"public_key":"{K}"}}"#),
+            format!(r#"{{"method":"Extension","public_key":"{K}"}}"#),
+            format!(r#"{{"method":"ReadOnly","public_key":"{K}","uri":"u"}}"#),
+            format!(r#"{{"public_key":"{K}"}}"#),
+            format!(r#"{{"extension":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"RawNsec":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Nsec":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Extension":{{"public_key":"{K}"}},"ReadOnly":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Extension":{{"public_key":"{K}"}},"Extension":{{"public_key":"{K}"}}}}"#),
+            r#"{"Extension":{}}"#.to_owned(),
+            r#"{"Extension":null}"#.to_owned(),
+            r#"{"Extension":"x"}"#.to_owned(),
+            format!(r#"{{"Extension":{{"public_key":"{K}","public_key":"{K}"}}}}"#),
+            format!(r#"{{"Extension":{{"public_key":"{off_curve}"}}}}"#),
+            r#"{"Extension":{"public_key":"zz"}}"#.to_owned(),
+            r#"{"Extension":{"public_key":""}}"#.to_owned(),
+            format!(r#"{{"Extension":{{"public_key":"{}"}}}}"#, &K[2..]),
+            r#"{"Extension":{"public_key":null}}"#.to_owned(),
+            r#"{"Extension":{"public_key":5}}"#.to_owned(),
+            format!(r#"{{"Extension":{{"public_key":["{K}"]}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","uri":"u"}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","client_secret_hex":"c"}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","uri":null,"client_secret_hex":"c"}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","uri":"u","client_secret_hex":5}}}}"#),
+            format!(r#"{{"Bunker":{{"public_key":"{K}","uri":["u"],"client_secret_hex":"c"}}}}"#),
+            format!(
+                r#"{{"Bunker":{{"public_key":"{K}","uri":"u","client_secret_hex":"c","uri":"u"}}}}"#
+            ),
+            format!(r#"{{"Passkey":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Passkey":{{"public_key":"{K}","credential_id":1}}}}"#),
+            format!(r#"{{"Passkey":{{"public_key":"{K}","credential_id":null}}}}"#),
+            format!(
+                r#"{{"Passkey":{{"public_key":"{K}","credential_id":"i","credential_id":"i"}}}}"#
+            ),
+            format!(r#"{{"Ncryptsec":{{"public_key":"{K}"}}}}"#),
+            format!(r#"{{"Ncryptsec":{{"public_key":"{K}","ncryptsec":true}}}}"#),
+            format!(r#"{{"Ncryptsec":{{"public_key":"{K}","uri":"u"}}}}"#),
+            format!(r#"{{"ReadOnly":{{"public_key":"{off_curve}","uri":"u"}}}}"#),
+        ];
+        for json in cases {
+            assert_eq!(decode(&json), None, "{json}");
         }
     }
 }
