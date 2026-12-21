@@ -697,6 +697,7 @@ pub enum NostrAuthError {
     /// The bunker's relay refused a request. The text is fixed, because relay frames are
     /// unauthenticated and a hostile relay chooses `reason`; the modal shows only the fixed text.
     #[error("The bunker's relay refused the request")]
+    #[non_exhaustive]
     BunkerRelayRefused {
         /// The relay's text with control and invisible characters removed, at most 200 characters.
         /// Untrusted: never show it as the app's own message.
@@ -769,9 +770,6 @@ pub enum NostrAuthError {
     /// bytes.
     #[error("NIP-44 encryption or decryption failed: {0}")]
     EncryptionFailed(String),
-    /// JSON serialization/deserialization failed.
-    #[error("Serialization error: {0}")]
-    Serialization(String),
 }
 
 #[cfg(test)]
