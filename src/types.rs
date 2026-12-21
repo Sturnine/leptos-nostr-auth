@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
@@ -448,22 +450,22 @@ macro_rules! strings {
         pub struct NostrAuthStrings {
             $(
                 #[doc = concat!("Default: \"", $default, "\"")]
-                pub $name: String,
+                pub $name: Cow<'static, str>,
             )*
             $(
                 #[cfg(feature = "insecure_nsec_input")]
                 #[doc = concat!("Default: \"", $gdefault, "\"")]
-                pub $gname: String,
+                pub $gname: Cow<'static, str>,
             )*
         }
 
         impl Default for NostrAuthStrings {
             fn default() -> Self {
                 Self {
-                    $($name: $default.to_owned(),)*
+                    $($name: Cow::Borrowed($default),)*
                     $(
                         #[cfg(feature = "insecure_nsec_input")]
-                        $gname: $gdefault.to_owned(),
+                        $gname: Cow::Borrowed($gdefault),
                     )*
                 }
             }

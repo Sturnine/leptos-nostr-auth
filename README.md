@@ -273,9 +273,9 @@ use leptos_nostr_auth::{NostrAuthConfig, NostrAuthStrings};
 
 let config = NostrAuthConfig {
     strings: NostrAuthStrings {
-        method_bunker: "Signer app".to_owned(),
-        subtitle_bunker: "Paste the link from your signer app".to_owned(),
-        login_with: "Sign in with {method}".to_owned(),
+        method_bunker: "Signer app".into(),
+        subtitle_bunker: "Paste the link from your signer app".into(),
+        login_with: "Sign in with {method}".into(),
         ..Default::default()
     },
     ..Default::default()

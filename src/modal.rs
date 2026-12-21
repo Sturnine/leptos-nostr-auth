@@ -59,7 +59,8 @@ impl ModalStep {
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsecWarn | Self::RawNsec => &t.title_secret_key,
         }
-        .clone()
+        .as_ref()
+        .to_owned()
     }
 }
 
@@ -80,7 +81,7 @@ fn text() -> Text {
 
 macro_rules! txt {
     ($text:expr, $field:ident) => {
-        $text.with(|t| t.$field.clone())
+        $text.with(|t| (*t.$field).to_owned())
     };
 }
 
@@ -2116,11 +2117,11 @@ mod tests {
     #[test]
     fn host_strings_replace_every_step_wording() {
         let strings = NostrAuthStrings {
-            login_with: "Sign in via {method}".to_owned(),
-            method_bunker: "Signer app".to_owned(),
-            unlock: "Open".to_owned(),
-            cancel: "Stop".to_owned(),
-            unlocking: "Working".to_owned(),
+            login_with: "Sign in via {method}".into(),
+            method_bunker: "Signer app".into(),
+            unlock: "Open".into(),
+            cancel: "Stop".into(),
+            unlocking: "Working".into(),
             ..NostrAuthStrings::default()
         };
         let render = |view: &dyn Fn() -> String| {
