@@ -31,7 +31,7 @@ jobs:
       - name: Cache nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', 'rust-toolchain.toml', 'examples/*/Cargo.lock') }}
+          primary-key: nix-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml', '**/Cargo.toml', '**/Cargo.lock') }}
           restore-prefixes-first-match: nix-v2-${{ runner.os }}-${{ runner.arch }}-
           gc-max-store-size: 2G
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
