@@ -216,7 +216,7 @@ define_time_provider!(BrowserClock);
 use leptos_nostr_auth::{NostrAuthConfig, NostrAuthProvider};
 
 # #[component] fn App() -> impl IntoView {
-let config = NostrAuthConfig { rp_name: "My App".to_owned(), ..Default::default() };
+let config = NostrAuthConfig::default().with(|c| c.rp_name = "My App".to_owned());
 view! { <NostrAuthProvider config=config>"…"</NostrAuthProvider> }
 # }
 ```
@@ -271,15 +271,13 @@ writes itself. Replace any of them, for plain words or another language:
 ```rust
 use leptos_nostr_auth::{NostrAuthConfig, NostrAuthStrings};
 
-let config = NostrAuthConfig {
-    strings: NostrAuthStrings {
-        method_bunker: "Signer app".into(),
-        subtitle_bunker: "Paste the link from your signer app".into(),
-        login_with: "Sign in with {method}".into(),
-        ..Default::default()
-    },
-    ..Default::default()
-};
+let config = NostrAuthConfig::default().with(|c| {
+    c.strings = NostrAuthStrings::default().with(|s| {
+        s.method_bunker = "Signer app".into();
+        s.subtitle_bunker = "Paste the link from your signer app".into();
+        s.login_with = "Sign in with {method}".into();
+    });
+});
 ```
 
 `login_with` takes `{method}`. A sentence that wraps a `<code>` is split in two (`bunker_intro_before`
@@ -339,10 +337,8 @@ and the memory is freed when the worker is terminated after each decrypt.
 
 ```rust
 # use leptos_nostr_auth::NostrAuthConfig;
-let config = NostrAuthConfig {
-    ncryptsec_worker_url: Some("/nostr-auth-worker_loader.js".to_owned()),
-    ..Default::default()
-};
+let config = NostrAuthConfig::default()
+    .with(|c| c.ncryptsec_worker_url = Some("/nostr-auth-worker_loader.js".to_owned()));
 ```
 
 `ncryptsec_worker_url` defaults to `None`, which decrypts on the main thread. The URL needs:

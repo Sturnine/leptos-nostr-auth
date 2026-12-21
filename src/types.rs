@@ -442,10 +442,7 @@ macro_rules! strings {
         /// Errors that come from [`NostrAuthError`] keep their own text. Match the error you
         /// receive to word it yourself.
         #[derive(Clone, Debug, PartialEq, Eq)]
-        #[expect(
-            clippy::exhaustive_structs,
-            reason = "consumers construct this with struct update syntax"
-        )]
+        #[non_exhaustive]
         pub struct NostrAuthStrings {
             $(
                 #[doc = concat!("Default: \"", $default, "\"")]
@@ -456,6 +453,16 @@ macro_rules! strings {
                 #[doc = concat!("Default: \"", $gdefault, "\"")]
                 pub $gname: Cow<'static, str>,
             )*
+        }
+
+        impl NostrAuthStrings {
+            /// Changes fields in place and returns the strings. The struct is `#[non_exhaustive]`,
+            /// so a struct literal with `..Default::default()` does not compile outside this crate.
+            #[must_use]
+            pub fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+                change(&mut self);
+                self
+            }
         }
 
         impl Default for NostrAuthStrings {
@@ -558,18 +565,15 @@ strings! {
 
 /// Configuration for [`crate::modal::NostrAuthModal`] and [`crate::context::NostrAuthProvider`].
 ///
-/// Construct with struct update syntax from [`Default`]:
+/// Start from [`Default`] and change fields with [`NostrAuthConfig::with`]:
 /// ```rust
 /// use leptos_nostr_auth::NostrAuthConfig;
 ///
-/// let config = NostrAuthConfig { rp_name: "My App".to_owned(), ..Default::default() };
+/// let config = NostrAuthConfig::default().with(|c| c.rp_name = "My App".to_owned());
 /// assert_eq!(config.rp_name, "My App");
 /// ```
 #[derive(Clone)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "consumers construct this with struct update syntax"
-)]
+#[non_exhaustive]
 pub struct NostrAuthConfig {
     /// Persist session to localStorage after login (default: `true`).
     ///
@@ -626,6 +630,16 @@ pub struct NostrAuthConfig {
     /// The modal's wording (default: English). The unlock step's busy text and every message the
     /// modal writes itself are here.
     pub strings: NostrAuthStrings,
+}
+
+impl NostrAuthConfig {
+    /// Changes fields in place and returns the config. The struct is `#[non_exhaustive]`, so a
+    /// struct literal with `..Default::default()` does not compile outside this crate.
+    #[must_use]
+    pub fn with(mut self, change: impl FnOnce(&mut Self)) -> Self {
+        change(&mut self);
+        self
+    }
 }
 
 impl Default for NostrAuthConfig {

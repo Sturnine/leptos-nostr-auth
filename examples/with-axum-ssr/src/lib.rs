@@ -49,11 +49,10 @@ fn send_csp() {
 
 #[component]
 pub fn App() -> impl IntoView {
-    let config = NostrAuthConfig {
-        rp_name: "Nostr Auth Example".into(),
-        ncryptsec_worker_url: Some("/nostr-auth-worker.js".into()),
-        ..Default::default()
-    };
+    let config = NostrAuthConfig::default().with(|c| {
+        c.rp_name = "Nostr Auth Example".into();
+        c.ncryptsec_worker_url = Some("/nostr-auth-worker.js".into());
+    });
 
     view! {
         <NostrAuthProvider config=config>
