@@ -1133,6 +1133,7 @@ fn StepPasskey(
 
     let (orphan, set_orphan) = signal(false);
 
+    let rp = move || rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
     let await_ceremony =
         move |begun: Result<PendingPasskey, NostrAuthError>, creating: bool| match begun {
             Ok(pending) => {
@@ -1199,9 +1200,8 @@ fn StepPasskey(
 
                 <button
                     on:click=move |_| {
-                        let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
                         let begun = rp_name
-                            .with_value(|rp_name| PasskeySession::begin_create(&rp, rp_name));
+                            .with_value(|rp_name| PasskeySession::begin_create(&rp(), rp_name));
                         await_ceremony(begun, true);
                     }
                 >
@@ -1210,8 +1210,7 @@ fn StepPasskey(
 
                 <button
                     on:click=move |_| {
-                        let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
-                        await_ceremony(PasskeySession::begin_authenticate(&rp, None), false);
+                        await_ceremony(PasskeySession::begin_authenticate(&rp(), None), false);
                     }
                 >
                     {txt!(t, passkey_restore)}

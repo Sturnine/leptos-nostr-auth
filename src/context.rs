@@ -420,16 +420,20 @@ pub fn NostrAuthProvider(
     let (unlocking, set_unlocking) = signal(false);
     let restore_handle = StoredValue::new(None::<AbortHandle>);
 
-    on_cleanup(move || {
+    let abort_restore = move || {
         restore_handle.with_value(|handle| {
             if let Some(handle) = handle {
-                #[cfg(feature = "tracing")]
-                if restoring.get_untracked() {
-                    debug!("aborting the running restore");
-                }
                 handle.abort();
             }
         });
+    };
+
+    on_cleanup(move || {
+        #[cfg(feature = "tracing")]
+        if restoring.get_untracked() && restore_handle.with_value(Option::is_some) {
+            debug!("aborting the running restore");
+        }
+        abort_restore();
     });
 
     let cancel_restore = move || {
@@ -437,11 +441,7 @@ pub fn NostrAuthProvider(
         if restoring.get_untracked() {
             debug!("cancelling the running restore");
         }
-        restore_handle.with_value(|handle| {
-            if let Some(handle) = handle {
-                handle.abort();
-            }
-        });
+        abort_restore();
         set_restoring.set(false);
         set_restore_error.set(None);
     };
@@ -759,11 +759,11 @@ mod tests {
     use crate::types::LoginMethod;
 
     const USER: &str = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
-    const EXTENSION_JSON: &str = r#"{"method":"Extension","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
-    const READ_ONLY_JSON: &str = r#"{"method":"ReadOnly","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}"#;
-    const BUNKER_JSON: &str = r#"{"method":"Bunker","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","client_secret_hex":"cc"}"#;
-    const PASSKEY_JSON: &str = r#"{"method":"Passkey","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","credential_id":"AAEC"}"#;
-    const NCRYPTSEC_JSON: &str = r#"{"method":"Ncryptsec","public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","ncryptsec":"ncryptsec1xx"}"#;
+    const EXTENSION_JSON: &str = r#"{"Extension":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}}"#;
+    const READ_ONLY_JSON: &str = r#"{"ReadOnly":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"}}"#;
+    const BUNKER_JSON: &str = r#"{"Bunker":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","uri":"bunker://bb?relay=wss%3A%2F%2Frelay.example","client_secret_hex":"cc"}}"#;
+    const PASSKEY_JSON: &str = r#"{"Passkey":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","credential_id":"AAEC"}}"#;
+    const NCRYPTSEC_JSON: &str = r#"{"Ncryptsec":{"public_key":"82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2","ncryptsec":"ncryptsec1xx"}}"#;
 
     fn public_key() -> nostr::key::PublicKey {
         nostr::key::PublicKey::from_hex(USER).unwrap()
