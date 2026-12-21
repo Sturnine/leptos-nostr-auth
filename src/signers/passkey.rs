@@ -19,13 +19,19 @@ use crate::types::NostrAuthError;
 #[derive(Clone)]
 pub struct PasskeySession {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
     keys: Keys,
     /// `credential.rawId` as raw bytes, not base64url, which is also what `authenticate` takes.
-    pub credential_id: Vec<u8>,
+    pub(crate) credential_id: Vec<u8>,
 }
 
 impl PasskeySession {
+    /// `credential.rawId` as raw bytes, not base64url, which is also what `authenticate` takes.
+    #[must_use]
+    pub fn credential_id(&self) -> &[u8] {
+        &self.credential_id
+    }
+
     /// Create a brand-new Nostr identity backed by a passkey.
     ///
     /// The ceremony starts at first poll, so spawning this from a click does not run it inside the

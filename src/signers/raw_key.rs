@@ -75,7 +75,7 @@ pub(super) fn decrypt_payload(
 #[derive(Clone)]
 pub struct RawKeySession {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
     keys: Keys,
     ncryptsec: Option<Zeroizing<String>>,
 }

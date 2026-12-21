@@ -9,7 +9,7 @@ use crate::types::NostrAuthError;
 #[non_exhaustive]
 pub struct Nip07Handle {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
 }
 
 impl Nip07Handle {
