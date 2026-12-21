@@ -100,8 +100,8 @@ pub struct NostrAuthContext {
     ///
     /// It does what a login in the modal does: ends a restore in flight, saves the session under
     /// [`NostrAuthConfig::storage_key`] by the rules in [`NostrAuthProvider`], replaces and closes
-    /// the previous session, and closes the modal. Its result is dropped without a trace if the
-    /// provider is gone.
+    /// the previous session, and closes the modal. `run` panics once the provider is gone, so use
+    /// `try_run` from code that can outlive it.
     pub login: Callback<AuthResult>,
     /// Delete the saved session and nothing else: the user stays logged in, a login in the modal
     /// continues and the modal stays open.
@@ -164,7 +164,7 @@ impl NostrAuthContext {
     ///   modal.
     /// - [`NostrAuthError::WrongPassword`] for a wrong password. The saved session is kept.
     /// - [`NostrAuthError::UnlockCancelled`] when a logout, a login, `forget_saved_session` or another
-    ///   tab's removal of the saved session ended it first.
+    ///   tab's removal of the saved session ended it first. Unmounting the provider ends it too.
     /// - A worker error such as [`NostrAuthError::NcryptsecWorkerFailed`].
     pub async fn unlock(&self, password: &str) -> Result<(), NostrAuthError> {
         let UnlockLink {
@@ -308,8 +308,8 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 /// | Login or logout during a restore | As above | The restore is cancelled, its result discarded, and `is_restoring` ends at once |
 /// | Failed or cancelled login in the modal | Untouched | A restore in flight continues |
 ///
-/// Per method, restore re-asks the extension for its key; opens a socket to the stored bunker relays
-/// in order and sends `get_public_key` with the stored pairing key; or, for a passkey, runs
+/// Per method, restore re-asks the extension for its key; sends `get_public_key` with the stored pairing key to
+/// every stored bunker relay at once; or, for a passkey, runs
 /// `navigator.credentials.get` from the login click. Each must return the stored key. A read-only
 /// session restores from the stored key, which must be on the curve. A bunker's matching key does
 /// not prove that the signer holds it, and a signer that answers `get_public_key` to a revoked
@@ -434,6 +434,8 @@ pub fn NostrAuthProvider(
             debug!("aborting the running restore");
         }
         abort_restore();
+        attempt.cancel();
+        unlock_attempt.cancel();
     });
 
     let cancel_restore = move || {
