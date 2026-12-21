@@ -69,9 +69,9 @@ impl PasskeySession {
     /// Returns an error when called with SSR features or when passkey authentication fails.
     pub async fn authenticate(
         rp_id: &str,
-        credential_id: Option<Vec<u8>>,
+        credential_id: Option<&[u8]>,
     ) -> Result<Self, NostrAuthError> {
-        imp::begin_authenticate(rp_id, credential_id.as_deref())?
+        imp::begin_authenticate(rp_id, credential_id)?
             .finish()
             .await
     }
