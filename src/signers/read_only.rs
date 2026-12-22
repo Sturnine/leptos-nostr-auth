@@ -8,7 +8,15 @@ use crate::types::NostrAuthError;
 #[non_exhaustive]
 pub struct ReadOnlyHandle {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
+}
+
+impl ReadOnlyHandle {
+    /// The public key being viewed.
+    #[must_use]
+    pub const fn public_key(&self) -> PublicKey {
+        self.public_key
+    }
 }
 
 /// Parses `npub1...` or `nprofile1...`, and refuses a key off the curve. No error quotes the

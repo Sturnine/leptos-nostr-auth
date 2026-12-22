@@ -59,7 +59,8 @@ impl ModalStep {
             #[cfg(feature = "insecure_nsec_input")]
             Self::RawNsecWarn | Self::RawNsec => &t.title_secret_key,
         }
-        .clone()
+        .as_ref()
+        .to_owned()
     }
 }
 
@@ -80,7 +81,7 @@ fn text() -> Text {
 
 macro_rules! txt {
     ($text:expr, $field:ident) => {
-        $text.with(|t| t.$field.clone())
+        $text.with(|t| (*t.$field).to_owned())
     };
 }
 
@@ -1132,6 +1133,7 @@ fn StepPasskey(
 
     let (orphan, set_orphan) = signal(false);
 
+    let rp = move || rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
     let await_ceremony =
         move |begun: Result<PendingPasskey, NostrAuthError>, creating: bool| match begun {
             Ok(pending) => {
@@ -1198,9 +1200,8 @@ fn StepPasskey(
 
                 <button
                     on:click=move |_| {
-                        let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
                         let begun = rp_name
-                            .with_value(|rp_name| PasskeySession::begin_create(&rp, rp_name));
+                            .with_value(|rp_name| PasskeySession::begin_create(&rp(), rp_name));
                         await_ceremony(begun, true);
                     }
                 >
@@ -1209,8 +1210,7 @@ fn StepPasskey(
 
                 <button
                     on:click=move |_| {
-                        let rp = rp_id.with_value(|rp_id| effective_rp_id(rp_id.as_deref()));
-                        await_ceremony(PasskeySession::begin_authenticate(&rp, None), false);
+                        await_ceremony(PasskeySession::begin_authenticate(&rp(), None), false);
                     }
                 >
                     {txt!(t, passkey_restore)}
@@ -2116,11 +2116,11 @@ mod tests {
     #[test]
     fn host_strings_replace_every_step_wording() {
         let strings = NostrAuthStrings {
-            login_with: "Sign in via {method}".to_owned(),
-            method_bunker: "Signer app".to_owned(),
-            unlock: "Open".to_owned(),
-            cancel: "Stop".to_owned(),
-            unlocking: "Working".to_owned(),
+            login_with: "Sign in via {method}".into(),
+            method_bunker: "Signer app".into(),
+            unlock: "Open".into(),
+            cancel: "Stop".into(),
+            unlocking: "Working".into(),
             ..NostrAuthStrings::default()
         };
         let render = |view: &dyn Fn() -> String| {

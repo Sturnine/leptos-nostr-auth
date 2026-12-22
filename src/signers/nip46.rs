@@ -27,10 +27,10 @@ use crate::types::{DEFAULT_BUNKER_PERMS, NostrAuthError};
 )]
 pub struct BunkerSession {
     /// The authenticated user's public key.
-    pub public_key: PublicKey,
+    pub(crate) public_key: PublicKey,
     /// This session's `bunker://` URI without its secret, working relay first. Informational: the
     /// stored session is built from the session's own signer key and relays, not from this field.
-    pub bunker_uri: String,
+    pub(crate) bunker_uri: String,
     timeout_secs: u32,
     /// Sent only by the pairing `connect`.
     perms: String,
@@ -43,6 +43,12 @@ pub struct BunkerSession {
 }
 
 impl BunkerSession {
+    /// This session's `bunker://` URI without its secret, working relay first. Informational.
+    #[must_use]
+    pub fn bunker_uri(&self) -> &str {
+        &self.bunker_uri
+    }
+
     /// Establish a NIP-46 connection from a `bunker://` URI (fresh login).
     ///
     /// Generates a new ephemeral local pairing keypair for this session.
