@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- Add an opt-in tracing feature that traces each auth step
+- Log in from your own UI through the auth context
+- Forget the saved session without logging out
+- Retry restoring the saved session on demand
+- Unlock a saved encrypted key from your own password form
+- Tell the app when a login created a new passkey identity
+- **Breaking:** Show the login modal as a native dialog that holds focus
+- **Breaking:** Keep busy buttons labelled and add Cancel while waiting
+- Show a name in place of the npub on the unlock step
+- **Breaking:** Let the host reword or translate the login modal's text
+- **Breaking:** Make NostrAuthConfig and NostrAuthStrings non_exhaustive
+- **Breaking:** Read a signer session's key and URI through getters
+- **Breaking:** Take the credential ID to authenticate with as a slice
+- **Breaking:** Drop Serialization, make BunkerRelayRefused extensible
+
+### Changed
+
+- Log through tracing instead of the browser console
+- Require nostr 0.45.11
+- Give one SigningFailed text for any altered event
+- **Breaking:** Make PersistedSession an enum, dropping 0.4 sessions
+- Restore a bunker session by asking all its relays at once
+- **Breaking:** Replace JSON sign_event with typed sign returning Event
+- **Breaking:** Make NostrAuthStrings fields Cow so defaults borrow
+
+### Fixed
+
+- Report a saved session only once its write succeeded
+- Read secret fields only on submit
+- **Breaking:** Return an error when the configured ncryptsec worker won't start
+- Read the saved session when a login or restore lands
+- Say an unlock can take up to a minute
+- **Breaking:** Compile nsec paste text only with insecure_nsec_input
+- Cancel logins in flight when the provider unmounts
+
+### Documentation
+
+- Explain when the saved session is read from storage
+- Drop upgrade guides and trim the readme
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -175,7 +219,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release.
 
-[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Sturnine/leptos-nostr-auth/compare/v0.3.0...v0.3.1
