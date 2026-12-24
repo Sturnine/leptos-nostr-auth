@@ -251,7 +251,9 @@ impl core::fmt::Debug for AuthResult {
 /// anyone who reads it. See "Bunkers" and "Security limits" in the README.
 ///
 /// Every `public_key` is checked as a point on the curve when decoded, so a stored value with a missing
-/// field, a field of another type, an unknown variant or an off-curve key reads as nothing stored.
+/// field, a field of another type, an unknown variant or an off-curve key cannot be decoded. The
+/// provider deletes such a value when it loads and reports `SavedSessionUnreadable`, unless
+/// `persist_session` is off.
 ///
 /// `Debug` prints `uri`, `client_secret_hex` and `ncryptsec` as `<redacted>`. Serde output carries
 /// them in full.
@@ -577,8 +579,9 @@ strings! {
 pub struct NostrAuthConfig {
     /// Persist session to localStorage after login (default: `true`).
     ///
-    /// With `false` the crate writes nothing on login, starts no restore and ignores removal in
-    /// other tabs. `logout` still deletes a stored session.
+    /// With `false` the crate writes nothing on login, starts no restore, ignores removal in
+    /// other tabs, and neither deletes nor reports a stored value it cannot read. `logout` still
+    /// deletes whatever is stored.
     pub persist_session: bool,
     /// localStorage key (default: `"leptos_nostr_auth_session"`)
     pub storage_key: String,
@@ -721,6 +724,11 @@ pub enum NostrAuthError {
     /// The stored session's login method is no longer in `NostrAuthConfig::allowed_methods`. The session is kept, and restores if the method is allowed again.
     #[error("This session's login method is no longer allowed")]
     RestoreMethodNotAllowed,
+    /// The stored session could not be decoded when the page loaded, so it was deleted: it may have
+    /// held a secret that nothing could use. If the browser refuses the deletion, the next load
+    /// tries again. Ask the user to sign in again. Reported once, in `NostrAuthContext::restore_error`.
+    #[error("Your saved sign-in could not be read. Sign in again")]
+    SavedSessionUnreadable,
     /// A WebAuthn / passkey operation failed.
     #[error("Passkey operation failed: {0}")]
     PasskeyFailed(String),

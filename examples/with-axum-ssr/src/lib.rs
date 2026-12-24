@@ -88,6 +88,13 @@ fn HomePage() -> impl IntoView {
                     >
                         "Login with Nostr"
                     </button>
+                    <p class="meta">
+                        {move || {
+                            auth.restore_error
+                                .get()
+                                .map(|e| format!("Saved session did not restore: {e}"))
+                        }}
+                    </p>
                     <Show when=move || auth.has_saved_session.get() fallback=|| ()>
                         {move || {
                             auth.locked_session
@@ -104,13 +111,6 @@ fn HomePage() -> impl IntoView {
                                     }
                                 })
                         }}
-                        <p class="meta">
-                            {move || {
-                                auth.restore_error
-                                    .get()
-                                    .map(|e| format!("Saved session did not restore: {e}"))
-                            }}
-                        </p>
                         <button
                             class="btn btn-ghost"
                             on:click=move |_| auth.logout.run(())

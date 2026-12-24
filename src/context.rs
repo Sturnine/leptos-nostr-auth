@@ -21,7 +21,7 @@ use crate::platform::{effective_rp_id, page_has_been_active, prompt_allowed};
 use crate::signers::RawKeySession;
 use crate::storage::{
     LoginStorageAction, Restorable, RestorePlan, awaited_session, begin_passkey_restore,
-    check_unlocked, initial_restoring, is_logout_storage_event, is_stored_ncryptsec,
+    check_unlocked, initial_restoring, is_logout_storage_event, is_stored_ncryptsec, load_session,
     locked_session_of, login_storage_action, ncryptsec_restore_target, read_session,
     remove_session, restore_lands, restore_plan, restore_session, write_session,
 };
@@ -73,9 +73,10 @@ pub struct NostrAuthContext {
     /// first hydrated render.
     pub locked_session: Signal<Option<LockedSession>>,
     /// Why the stored session did not restore. It is kept and retried on the next load, or for a
-    /// passkey, on the next login click. `None` for a passkey or ncryptsec awaiting its click or
-    /// password, since nothing has failed; stored data of either that can never open is reported at
-    /// load. Cleared by a login, a logout, a logout in another tab or a new attempt.
+    /// passkey, on the next login click, except after `SavedSessionUnreadable`, which means it was
+    /// deleted. `None` for a passkey or ncryptsec awaiting its click or password, since nothing
+    /// has failed; stored data of either that can never open is reported at load. Cleared by a
+    /// login, a logout, a logout in another tab or a new attempt.
     ///
     /// Treat the text as untrusted display text: it can carry words from an extension or a relay.
     pub restore_error: Signal<Option<NostrAuthError>>,
@@ -299,7 +300,7 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 /// | Extension does not answer within 30 s on restore | Kept | Logged out; `restore_error` is `ExtensionTimeout`. A later answer is discarded; retried on the next load |
 /// | Stored passkey or ncryptsec that can never restore (bad base64, an unparseable ncryptsec) | Kept | Logged out, no prompt or network call; `restore_error` says why |
 /// | Stored method not in `allowed_methods` | Kept | Logged out, no prompt or network call; `restore_error` is `RestoreMethodNotAllowed` |
-/// | Stored JSON cannot be decoded (bad hex, a key off the curve, missing fields) | Kept | Reads as nothing stored. `logout` removes it |
+/// | Stored value cannot be decoded at page load (bad hex, a key off the curve, missing fields) | Deleted, or kept if `persist_session` is off | Logged out; `restore_error` is `SavedSessionUnreadable`, or `None` if `persist_session` is off |
 /// | New login, persistable method | Overwritten | |
 /// | New login, not persistable, same public key | Kept | A reload restores the stored login |
 /// | New login, not persistable, different public key | Cleared | A reload is logged out instead of returning the old identity |
@@ -342,7 +343,9 @@ pub fn try_use_nostr_auth() -> Option<NostrAuthContext> {
 ///   event for it, even if nothing of ours was stored, because the event does not say what was
 ///   removed. An in-memory ncryptsec or nsec login ends too. Use `removeItem` for your own keys.
 ///   Chromium fires no event when the origin's storage was already empty.
-/// - Undecodable bytes under our key count the same: removing them logs this tab out.
+/// - Undecodable bytes under our key count the same: removing them logs this tab out. Loading a
+///   page with `persist_session` on removes them, so while tabs run different versions of this
+///   crate, a page that cannot read another version's session deletes it, logging other tabs out.
 /// - A restore still running when another tab stores a different identity is dropped.
 /// - A page restored from the back/forward cache gets no `storage` event for a logout that happened
 ///   meanwhile.
@@ -397,8 +400,15 @@ pub fn NostrAuthProvider(
     let (auth, set_auth) = signal(None::<AuthResult>);
     let (show_modal, set_show_modal) = signal(false);
 
-    let (stored_session, set_stored_session) =
-        signal(cfg.with_value(|c| read_session(&c.storage_key)));
+    let (loaded, unreadable) = cfg.with_value(|c| {
+        if c.persist_session {
+            load_session(&c.storage_key)
+        } else {
+            (read_session(&c.storage_key), false)
+        }
+    });
+    let unreadable = StoredValue::new(unreadable);
+    let (stored_session, set_stored_session) = signal(loaded);
     let delete_stored_session = move || {
         cfg.with_value(|c| remove_session(&c.storage_key));
         set_stored_session.set(None);
@@ -444,6 +454,7 @@ pub fn NostrAuthProvider(
             debug!("cancelling the running restore");
         }
         abort_restore();
+        unreadable.set_value(false);
         set_restoring.set(false);
         set_restore_error.set(None);
     };
@@ -552,6 +563,11 @@ pub fn NostrAuthProvider(
 
     Effect::new(move |_| {
         set_settled.set(true);
+        // Set here, not at setup, so the first hydrated render matches the server's. A login or
+        // logout during that render has already cleared it.
+        if unreadable.get_value() {
+            set_restore_error.set(Some(NostrAuthError::SavedSessionUnreadable));
+        }
         start_restore();
     });
 
@@ -948,10 +964,9 @@ mod stale_restore {
         out.set_value(Some(use_nostr_auth()));
     }
 
-    #[wasm_bindgen_test]
-    async fn restore_landing_after_another_tab_stored_is_dropped() {
+    /// Fakes the DOM and a localStorage holding `value`, and starts leptos's executor.
+    fn fake_page(key: &str, value: &str) {
         crate::signers::test_ws::install();
-        let key = NostrAuthConfig::default().storage_key;
         js_sys::eval(&format!(
             "globalThis.window = globalThis;
             const node = () => new Proxy(function () {{}}, {{
@@ -966,19 +981,94 @@ mod stale_restore {
             globalThis.addEventListener = bus.addEventListener.bind(bus);
             globalThis.removeEventListener = bus.removeEventListener.bind(bus);
             globalThis.dispatchEvent = bus.dispatchEvent.bind(bus);
-            const items = new Map([[{key:?}, {user:?}]]);
+            globalThis.__items = new Map([[{key:?}, {value:?}]]);
+            const items = globalThis.__items;
             Object.defineProperty(globalThis, 'localStorage', {{ configurable: true, value: {{
               getItem: (k) => items.has(k) ? items.get(k) : null,
               setItem: (k, v) => {{ items.set(k, String(v)); }},
               removeItem: (k) => {{ items.delete(k); }},
             }} }});
             globalThis.nostr = {{ getPublicKey: () => new Promise((r) => {{ globalThis.__answer = () => r({USER:?}); }}) }};",
-            user = stored(USER),
         ))
         .unwrap();
         // Mounting nothing is the public way to start leptos's wasm executor.
         let mount_point = js_sys::eval("globalThis.__mountPoint").unwrap();
         leptos::mount::mount_to(mount_point.unchecked_into(), || ()).forget();
+    }
+
+    #[component]
+    fn LogoutProbe(out: StoredValue<Option<NostrAuthContext>>) -> impl IntoView {
+        let ctx = use_nostr_auth();
+        ctx.logout.run(());
+        out.set_value(Some(ctx));
+    }
+
+    const UNREADABLE: &str = r#"{"method":"Bunker","client_secret_hex":"00"}"#;
+
+    /// Loads `UNREADABLE` and returns (error, has a saved session, value still stored).
+    async fn load_unreadable(
+        persist_session: bool,
+        logout_at_once: bool,
+    ) -> (Option<NostrAuthError>, bool, bool) {
+        let config = NostrAuthConfig {
+            persist_session,
+            ..NostrAuthConfig::default()
+        };
+        fake_page(&config.storage_key, UNREADABLE);
+        let owner = Owner::new();
+        let out = owner.with(|| StoredValue::new(None));
+        let view = owner.with(|| {
+            view! {
+                <NostrAuthProvider config=config>
+                    {if logout_at_once {
+                        view! { <LogoutProbe out=out /> }.into_any()
+                    } else {
+                        view! { <Probe out=out /> }.into_any()
+                    }}
+                </NostrAuthProvider>
+            }
+        });
+        let ctx = out.get_value().unwrap();
+        tick(20).await;
+        let seen = (
+            ctx.restore_error.get_untracked(),
+            ctx.has_saved_session.get_untracked(),
+            js_sys::eval("__items.size > 0").unwrap().is_truthy(),
+        );
+        js_sys::eval("delete globalThis.localStorage; delete globalThis.document;").unwrap();
+        drop(view);
+        drop(owner);
+        seen
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unreadable_saved_session_is_deleted_and_reported() {
+        let seen = load_unreadable(true, false).await;
+        assert!(
+            matches!(
+                seen,
+                (Some(NostrAuthError::SavedSessionUnreadable), false, false)
+            ),
+            "{seen:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn without_persistence_an_unreadable_saved_session_is_left_alone() {
+        let seen = load_unreadable(false, false).await;
+        assert!(matches!(seen, (None, false, true)), "{seen:?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_logout_during_the_first_render_hides_the_unreadable_session_error() {
+        let seen = load_unreadable(true, true).await;
+        assert!(matches!(seen, (None, false, false)), "{seen:?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn restore_landing_after_another_tab_stored_is_dropped() {
+        let key = NostrAuthConfig::default().storage_key;
+        fake_page(&key, &stored(USER));
 
         let owner = Owner::new();
         let out = owner.with(|| StoredValue::new(None));

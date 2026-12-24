@@ -137,23 +137,40 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
+/// The read made at page load. A value that cannot be decoded may still hold a secret and nothing
+/// can use it, so it is deleted and the second field is true. A failed read deletes nothing.
+/// Later reads must not delete: another tab running a newer format may have just written.
+pub fn load_session(key: &str) -> (Option<PersistedSession>, bool) {
+    decode_session(key).map_or_else(
+        |()| {
+            remove_session(key);
+            (None, true)
+        },
+        |session| (session, false),
+    )
+}
+
 /// Undecodable JSON reads as nothing stored.
 pub fn read_session(key: &str) -> Option<PersistedSession> {
+    decode_session(key).ok().flatten()
+}
+
+/// `Err` only for a value that was read and cannot be decoded.
+fn decode_session(key: &str) -> Result<Option<PersistedSession>, ()> {
     let Some(storage) = local_storage() else {
         trace!(storage_key = key, "read: localStorage unavailable");
-        return None;
+        return Ok(None);
     };
     let Some(json) = storage.get_item(key).ok().flatten().map(Zeroizing::new) else {
         trace!(storage_key = key, "read: nothing stored");
-        return None;
+        return Ok(None);
     };
-    let session = serde_json::from_str(&json).ok();
-    if session.is_some() {
-        trace!(storage_key = key, "read: stored session found");
-    } else {
-        warn!(storage_key = key, "read: stored value cannot be decoded");
-    }
-    session
+    // serde's error can quote the stored value, so it is dropped.
+    serde_json::from_str(&json)
+        .inspect(|_| trace!(storage_key = key, "read: stored value decoded"))
+        .map_err(|_quotes_the_value| {
+            warn!(storage_key = key, "read: stored value cannot be decoded");
+        })
 }
 
 /// Whether the write succeeded. A failed one leaves what was stored.
@@ -1400,13 +1417,32 @@ mod session_storage {
         let kept = read_session(KEY);
         remove_session(KEY);
         let removed = read_session(KEY);
-        js_sys::eval("__items.set('k', 'not json{')").unwrap();
-        let undecodable = read_session(KEY);
-        js_sys::eval(&format!(
-            "__items.set('k', JSON.stringify({{ method: 'ReadOnly', public_key: '{OFF_CURVE}' }}))"
-        ))
+        let mut undecodable = Vec::new();
+        for bad in [
+            "not json{".to_owned(),
+            format!(r#"{{"ReadOnly":{{"public_key":"{OFF_CURVE}"}}}}"#),
+            r#"{"method":"Bunker","client_secret_hex":"00"}"#.to_owned(),
+        ] {
+            js_sys::eval(&format!("__items.set('k', {bad:?})")).unwrap();
+            let read = read_session(KEY);
+            let survives_a_later_read = js_sys::eval("__items.has('k')").unwrap().as_bool();
+            let loaded = load_session(KEY);
+            let deleted = js_sys::eval("!__items.has('k')").unwrap().as_bool();
+            undecodable.push((read, survives_a_later_read, loaded, deleted));
+        }
+        js_sys::eval("__items.set('k', 'null')").unwrap();
+        let null = load_session(KEY);
+        js_sys::eval("__full = false").unwrap();
+        write_session(KEY, &first);
+        let valid = load_session(KEY);
+        let untouched = read_session(KEY);
+        js_sys::eval(
+            "__items.set('k', 'not json{');
+            localStorage.getItem = () => { throw new Error('denied'); };",
+        )
         .unwrap();
-        let off_curve = read_session(KEY);
+        let unreadable = load_session(KEY);
+        let kept_on_error = js_sys::eval("__items.has('k')").unwrap().as_bool();
         js_sys::eval(
             "delete globalThis.localStorage; delete globalThis.__items; delete globalThis.__full;",
         )
@@ -1414,9 +1450,15 @@ mod session_storage {
         let unavailable = !write_session(KEY, &first);
         assert_eq!(before, None);
         assert!(written && refused && unavailable);
-        assert_eq!(kept, Some(first));
+        assert_eq!(kept.as_ref(), Some(&first));
         assert_eq!(removed, None);
-        assert_eq!(undecodable, None);
-        assert_eq!(off_curve, None);
+        for case in undecodable {
+            assert_eq!(case, (None, Some(true), (None, true), Some(true)));
+        }
+        assert_eq!(null, (None, false));
+        assert_eq!(valid, (Some(first.clone()), false));
+        assert_eq!(untouched, Some(first));
+        assert_eq!(unreadable, (None, false));
+        assert_eq!(kept_on_error, Some(true));
     }
 }

@@ -61,6 +61,7 @@ fn Home() -> impl IntoView {
             when=move || auth.is_authenticated.get()
             fallback=move || view! {
                 <button on:click=move |_| auth.show_login.run(())>"Log in with Nostr"</button>
+                <p>{move || auth.restore_error.get().map(|e| format!("Not restored: {e}"))}</p>
                 // A kept session needs a way out, and may be one the user can unlock
                 <Show when=move || auth.has_saved_session.get()>
                     {move || auth.locked_session.get().map(|locked| {
@@ -69,7 +70,6 @@ fn Home() -> impl IntoView {
                             <button on:click=move |_| auth.show_login.run(())>{format!("Unlock {who}")}</button>
                         }
                     })}
-                    <p>{move || auth.restore_error.get().map(|e| format!("Not restored: {e}"))}</p>
                     <button on:click=move |_| auth.forget_saved_session.run(())>"Forget saved session"</button>
                 </Show>
             }
@@ -225,7 +225,7 @@ The defaults suit most apps.
 
 | Field | Default | Notes |
 |---|---|---|
-| `persist_session` | `true` | With `false` nothing is saved or restored, and other tabs are ignored. `logout` still deletes a saved session |
+| `persist_session` | `true` | With `false` nothing is saved or restored, other tabs are ignored, and a saved session that can't be read is left alone. `logout` still deletes whatever is saved |
 | `storage_key` | `"leptos_nostr_auth_session"` | localStorage key |
 | `allowed_methods` | `LoginMethod::all()` | Methods shown; the modal fixes their order. `all()` never includes `RawNsec`. A saved session of a removed method is kept but not restored (`RestoreMethodNotAllowed`) |
 | `close_on_backdrop_click`, `close_on_escape` | `true` | |
@@ -459,8 +459,10 @@ What is saved per method, besides the public key:
 
 - **A failed restore keeps the session.** The user is logged out, `restore_error` says why, and
   restore is tried again on the next load. Only `logout`, `forget_saved_session` or a login as a
-  different identity removes it. Show a "forget saved session" button when `has_saved_session` is true and
-  `is_authenticated` is false, as in the quick start.
+  different identity removes it. Show a "forget saved session" button when `has_saved_session` is
+  true and `is_authenticated` is false, as in the quick start. A saved session that can't be read
+  is the exception: it is deleted on load and `restore_error` is `SavedSessionUnreadable`, so ask
+  the user to sign in again.
 - **Offer "Unlock" when `locked_session` is `Some`.** Call `show_login` from it, as in the quick
   start, and keep "Forget saved session" beside it in every case. A saved ncryptsec otherwise
   leaves a logged-out page after every reload. A wrong password keeps it. A stored value no
